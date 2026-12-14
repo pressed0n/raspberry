@@ -325,7 +325,29 @@ const loginProviders: Migration = {
   },
 };
 
-export const migrations: readonly Migration[] = [baseline, childPageLinks, authSchema, pageOrder, fileBlobs, databases, propertyIcons, loginProviders];
+/**
+ * Page sharing (B57): user-to-user shares and public read-only links.
+ *
+ * Additive only: `page_shares` grants a specific user viewer or editor access to
+ * a page (and its subtree), and `public_shares` holds the active or revoked
+ * unauthenticated view-only token for a page.
+ */
+const pageSharing: Migration = {
+  version: 9,
+  name: "page sharing: user shares and public links",
+  async up(sql) {
+    for (const statement of [
+      "CREATE TABLE IF NOT EXISTS page_shares (page_id TEXT NOT NULL REFERENCES pages(id), user_id TEXT NOT NULL REFERENCES users(id), role TEXT NOT NULL CHECK (role IN ('viewer', 'editor')), created_by TEXT NOT NULL REFERENCES users(id), created_at TEXT NOT NULL, PRIMARY KEY (page_id, user_id))",
+      "CREATE INDEX IF NOT EXISTS page_shares_user ON page_shares(user_id)",
+      "CREATE TABLE IF NOT EXISTS public_shares (page_id TEXT PRIMARY KEY REFERENCES pages(id), token TEXT NOT NULL, created_by TEXT NOT NULL REFERENCES users(id), created_at TEXT NOT NULL, revoked_at TEXT)",
+      "CREATE UNIQUE INDEX IF NOT EXISTS public_shares_token ON public_shares(token)",
+    ]) {
+      await sql.query(statement);
+    }
+  },
+};
+
+export const migrations: readonly Migration[] = [baseline, childPageLinks, authSchema, pageOrder, fileBlobs, databases, propertyIcons, loginProviders, pageSharing];
 
 export type MigrationResult = { applied: number[]; version: number };
 

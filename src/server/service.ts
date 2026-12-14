@@ -1,30 +1,38 @@
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { createPageSchema, patchPageSchema, movePageSchema, documentSchema, emptyDocument, createPageLink, pageReferences, plainText, wordCount, type PatchPageInput, type Page, type PageSummary, type Revision } from "../lib/document";
+import { AppError, access, localActor, type Actor } from "./actor";
 import { type Database, type Sql, LOCAL_USER_ID, LOCAL_WORKSPACE_ID } from "./database";
+import { resolvePageAccess } from "./shares";
 import { stamp } from "./sync";
 
-export type Actor = { userId: string; workspaceId: string; clientId: string };
-export const localActor = (clientId = "browser"): Actor => ({ userId: LOCAL_USER_ID, workspaceId: LOCAL_WORKSPACE_ID, clientId });
-export class AppError extends Error {
-  /* `details` is the error's *argument*, not its decoration: a refusal that says "3
-     cells hold values this type cannot read" has to hand the client the 3, or the
-     client can only print a sentence and hope. It travels in the envelope beside code
-     and message; nothing else in the service reads it, so adding it later to another
-     error costs no refactor. */
-  constructor(public status: number, public code: string, message: string, public details?: unknown) { super(message); }
-}
+export { AppError, access, localActor, type Actor };
 type Row = Record<string, unknown>;
-function page(row: Row): Page {
+function page(row: Row, meta?: Partial<Pick<PageSummary, "shared" | "access" | "ownerName" | "isShared">>): Page {
   const content = JSON.parse(String(row.content)) as Page["content"];
-  return { id: String(row.id), parentId: row.parent_id ? String(row.parent_id) : null, title: String(row.title), icon: row.icon as Page["icon"], content,
+  return {
+    id: String(row.id), parentId: row.parent_id ? String(row.parent_id) : null, title: String(row.title), icon: row.icon as Page["icon"], content,
     favorite: Number(row.favorite) === 1, revision: Number(row.revision), schemaVersion: 1, createdAt: String(row.created_at), updatedAt: String(row.updated_at), deletedAt: row.deleted_at ? String(row.deleted_at) : null, wordCount: wordCount(content),
-    position: Number(row.position ?? 0) };
+    position: Number(row.position ?? 0),
+    ...(meta?.shared ? { shared: true } : {}),
+    ...(meta?.access ? { access: meta.access } : {}),
+    ...(meta?.ownerName ? { ownerName: meta.ownerName } : {}),
+    ...(meta?.isShared ? { isShared: true } : {}),
+  };
 }
-function summary(row: Row): PageSummary { const { content: _content, schemaVersion: _schema, ...value } = page(row); return value; }
-export async function access(sql: Sql, actor: Actor, write = false) {
-  const [membership] = await sql.query("SELECT role FROM memberships WHERE user_id=$1 AND workspace_id=$2", [actor.userId, actor.workspaceId]);
-  if (!membership || (write && membership.role === "viewer")) throw new AppError(403, "forbidden", "You do not have permission for this workspace.");
+function summary(row: Row, meta?: Partial<Pick<PageSummary, "shared" | "access" | "ownerName" | "isShared">>): PageSummary {
+  const { content: _content, schemaVersion: _schema, ...value } = page(row, meta);
+  return value;
+}
+async function sharedFlagForIds(sql: Sql, ids: string[]): Promise<Set<string>> {
+  if (!ids.length) return new Set();
+  const slots = ids.map((_, index) => `$${index + 1}`).join(",");
+  const userShared = await sql.query(`SELECT DISTINCT page_id FROM page_shares WHERE page_id IN (${slots})`, ids);
+  const publicShared = await sql.query(`SELECT page_id FROM public_shares WHERE revoked_at IS NULL AND page_id IN (${slots})`, ids);
+  const out = new Set<string>();
+  for (const row of userShared) out.add(String(row.page_id));
+  for (const row of publicShared) out.add(String(row.page_id));
+  return out;
 }
 async function find(sql: Sql, actor: Actor, id: string, includeTrash = false): Promise<Row> {
   const [row] = await sql.query("SELECT * FROM pages WHERE id=$1 AND workspace_id=$2", [id, actor.workspaceId]);
@@ -64,23 +72,32 @@ async function nextSiblingPosition(sql: Sql, actor: Actor, parentId: string | nu
   return top + 1;
 }
 async function updatePage(sql: Sql, actor: Actor, id: string, data: PatchPageInput, hash: string) {
-  await access(sql, actor, true);
-  const previous = await receipt(sql, actor, data.mutationId, hash); if (previous) return previous;
-  const current = await find(sql, actor, id);
+  const resolved = await resolvePageAccess(sql, actor, id);
+  if (!resolved.access.canEdit) throw new AppError(403, "forbidden", "You have view-only access to this page.");
+  if (!resolved.access.inWorkspace && (data.favorite !== undefined || data.parentId !== undefined)) {
+    throw new AppError(403, "forbidden", "Only the page owner can move or favourite a shared page.");
+  }
+  const effectiveActor: Actor = { ...actor, workspaceId: resolved.access.ownerWorkspaceId };
+  const previous = await receipt(sql, effectiveActor, data.mutationId, hash); if (previous) return previous;
+  const current = resolved.row;
   const content = data.content ?? JSON.parse(String(current.content));
-  await validatePageReferences(sql, actor, content);
+  await validatePageReferences(sql, effectiveActor, content);
   const previousParent = current.parent_id ? String(current.parent_id) : null;
   const parentId = data.parentId === undefined ? previousParent : data.parentId;
   /* A reparent through a plain patch appends to the end of its new siblings. Without
      this the page would keep the position it held among its *old* siblings and could
      tie with one already there — two pages claiming slot 3, separated only by
      created_at, which is the invisible ordering this change exists to remove. */
-  const position = parentId === previousParent ? Number(current.position ?? 0) : await nextSiblingPosition(sql, actor, parentId);
-  if (parentId !== previousParent) await assertMovable(sql, actor, id, parentId);
-  const [row] = await sql.query("UPDATE pages SET title=$1,icon=$2,content=$3,plain_text=$4,favorite=$5,parent_id=$6,revision=revision+1,updated_at=$7,position=$11 WHERE id=$8 AND workspace_id=$9 AND revision=$10 AND deleted_at IS NULL RETURNING *", [data.title === undefined ? current.title : data.title || "Untitled", data.icon ?? current.icon, JSON.stringify(content), plainText(content), data.favorite === undefined ? current.favorite : data.favorite ? 1 : 0, parentId, new Date().toISOString(), id, actor.workspaceId, data.expectedRevision, position]);
+  const position = parentId === previousParent ? Number(current.position ?? 0) : await nextSiblingPosition(sql, effectiveActor, parentId);
+  if (parentId !== previousParent) await assertMovable(sql, effectiveActor, id, parentId);
+  const [row] = await sql.query("UPDATE pages SET title=$1,icon=$2,content=$3,plain_text=$4,favorite=$5,parent_id=$6,revision=revision+1,updated_at=$7,position=$11 WHERE id=$8 AND workspace_id=$9 AND revision=$10 AND deleted_at IS NULL RETURNING *", [data.title === undefined ? current.title : data.title || "Untitled", data.icon ?? current.icon, JSON.stringify(content), plainText(content), data.favorite === undefined ? current.favorite : data.favorite ? 1 : 0, parentId, new Date().toISOString(), id, effectiveActor.workspaceId, data.expectedRevision, position]);
   if (!row) throw new AppError(409, "revision_conflict", "This page changed elsewhere. Your draft is preserved; reload the saved version before trying again.");
-  await snapshot(sql, row, actor); const result = page(row);
-  await remember(sql, actor, data.mutationId, hash, result); return result;
+  await snapshot(sql, row, effectiveActor);
+  const meta = resolved.access.inWorkspace
+    ? ((await sharedFlagForIds(sql, [id])).has(id) ? { isShared: true } : undefined)
+    : { shared: true, access: resolved.access.role, ownerName: resolved.access.ownerName };
+  const result = page(row, meta);
+  await remember(sql, effectiveActor, data.mutationId, hash, result); return result;
 }
 /* ---------------------------------------------------------------------------
    Database scope, for delete and restore.
@@ -156,7 +173,8 @@ async function assertMovable(sql: Sql, actor: Actor, id: string, parentId: strin
 const blockChangeSchema = z.object({ expectedRevision: z.number().int().positive(), mutationId: z.string().uuid(), blocks: documentSchema }).strict();
 
 async function linkChildPage(sql: Sql, actor: Actor, parentId: string, child: Page) {
-  const parent = page(await find(sql, actor, parentId));
+  const resolved = await resolvePageAccess(sql, actor, parentId);
+  const parent = page(resolved.row);
   if (pageReferences(parent.content).includes(child.id)) return;
   await updatePage(sql, actor, parentId, { expectedRevision: parent.revision, mutationId: randomUUID(), content: documentSchema.parse([...parent.content, createPageLink(child, "child")]) }, fingerprint("child-link", child.id));
 }
@@ -245,7 +263,9 @@ export class RaspberryService {
          because it is a recency list — "what did I just delete" — not a tree. */
       const order = options.trash ? "created_at,id" : "position,created_at,id";
       const rows = await sql.query(`SELECT * FROM pages WHERE ${where.join(" AND ")} ORDER BY ${order} LIMIT $${values.length - 1} OFFSET $${values.length}`, values);
-      return rows.map(summary);
+      if (options.trash) return rows.map((row) => summary(row));
+      const sharedIds = await sharedFlagForIds(sql, rows.map((row) => String(row.id)));
+      return rows.map((row) => summary(row, sharedIds.has(String(row.id)) ? { isShared: true } : undefined));
     });
   }
   /**
@@ -265,29 +285,64 @@ export class RaspberryService {
     return this.database.transaction(async (sql) => {
       await access(sql, actor);
       const slots = ids.map((_, index) => `$${index + 2}`).join(",");
-      const watched = ids.length
-        ? (await sql.query(`SELECT * FROM pages WHERE workspace_id=$1 AND id IN (${slots})`, [actor.workspaceId, ...ids])).map(summary)
+      const ownRows = ids.length
+        ? await sql.query(`SELECT * FROM pages WHERE workspace_id=$1 AND id IN (${slots})`, [actor.workspaceId, ...ids])
         : [];
-      return { stamp: await stamp(sql, actor.workspaceId), pages: watched };
+      const sharedIds = await sharedFlagForIds(sql, ownRows.map((row) => String(row.id)));
+      const watched: PageSummary[] = ownRows.map((row) => summary(row, sharedIds.has(String(row.id)) ? { isShared: true } : undefined));
+      const seen = new Set(ownRows.map((row) => String(row.id)));
+      for (const id of ids) {
+        if (seen.has(id)) continue;
+        try {
+          const resolved = await resolvePageAccess(sql, actor, id);
+          watched.push(summary(resolved.row, {
+            shared: true,
+            access: resolved.access.role,
+            ownerName: resolved.access.ownerName,
+          }));
+        } catch { /* Unavailable, trashed, or revoked shared pages are dropped from watched. */ }
+      }
+      return { stamp: await stamp(sql, actor.workspaceId, actor.userId), pages: watched };
     });
   }
-  get(actor: Actor, id: string) { return this.database.transaction(async (sql) => { await access(sql, actor); return page(await find(sql, actor, id)); }); }
+  get(actor: Actor, id: string) {
+    return this.database.transaction(async (sql) => {
+      const resolved = await resolvePageAccess(sql, actor, id);
+      if (!resolved.access.inWorkspace) {
+        return page(resolved.row, {
+          shared: true,
+          access: resolved.access.role,
+          ownerName: resolved.access.ownerName,
+        });
+      }
+      const isShared = (await sharedFlagForIds(sql, [id])).has(id);
+      return page(resolved.row, isShared ? { isShared: true } : undefined);
+    });
+  }
   create(actor: Actor, input: unknown) {
     const data = createPageSchema.parse(input);
     const hash = fingerprint("create", data);
     return this.database.transaction(async (sql) => {
-      await access(sql, actor, true);
-      const previous = await receipt(sql, actor, data.mutationId, hash); if (previous) return previous;
-      if (data.parentId) await find(sql, actor, data.parentId);
+      let targetActor = actor;
+      if (data.parentId) {
+        const parentAccess = await resolvePageAccess(sql, actor, data.parentId);
+        if (!parentAccess.access.canEdit) throw new AppError(403, "forbidden", "You have view-only access to this page.");
+        targetActor = { ...actor, workspaceId: parentAccess.access.ownerWorkspaceId };
+      } else {
+        await access(sql, actor, true);
+      }
+      const previous = await receipt(sql, targetActor, data.mutationId, hash); if (previous) return previous;
       const now = new Date().toISOString(), content = data.content ?? emptyDocument();
-      await validatePageReferences(sql, actor, content);
+      await validatePageReferences(sql, targetActor, content);
       /* A new page appends to its siblings. The column default of 0 would have put every
          new page at the top of its parent, which reads as "the sidebar just jumped". */
-      const position = await nextSiblingPosition(sql, actor, data.parentId ?? null);
-      const [row] = await sql.query("INSERT INTO pages(id,workspace_id,parent_id,title,icon,content,plain_text,created_at,updated_at,position) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$8,$9) RETURNING *", [randomUUID(), actor.workspaceId, data.parentId, data.title || "Untitled", data.icon, JSON.stringify(content), plainText(content), now, position]);
-      await snapshot(sql, row, actor); const result = page(row);
+      const position = await nextSiblingPosition(sql, targetActor, data.parentId ?? null);
+      const [row] = await sql.query("INSERT INTO pages(id,workspace_id,parent_id,title,icon,content,plain_text,created_at,updated_at,position) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$8,$9) RETURNING *", [randomUUID(), targetActor.workspaceId, data.parentId, data.title || "Untitled", data.icon, JSON.stringify(content), plainText(content), now, position]);
+      await snapshot(sql, row, targetActor);
+      const isForeign = targetActor.workspaceId !== actor.workspaceId;
+      const result = page(row, isForeign ? { shared: true, access: "editor" } : undefined);
       if (data.parentId && data.linkInParent) await linkChildPage(sql, actor, data.parentId, result);
-      await remember(sql, actor, data.mutationId, hash, result); return result;
+      await remember(sql, targetActor, data.mutationId, hash, result); return result;
     });
   }
   patch(actor: Actor, id: string, input: unknown) {
@@ -297,9 +352,11 @@ export class RaspberryService {
   mutateBlocks(actor: Actor, id: string, operation: "append" | "update", input: unknown) {
     const data = blockChangeSchema.parse(input), hash = fingerprint(`${operation}:${id}`, data);
     return this.database.transaction(async (sql) => {
-      await access(sql, actor, true);
-      const previous = await receipt(sql, actor, data.mutationId, hash); if (previous) return previous;
-      const current = page(await find(sql, actor, id));
+      const resolved = await resolvePageAccess(sql, actor, id);
+      if (!resolved.access.canEdit) throw new AppError(403, "forbidden", "You have view-only access to this page.");
+      const targetActor: Actor = { ...actor, workspaceId: resolved.access.ownerWorkspaceId };
+      const previous = await receipt(sql, targetActor, data.mutationId, hash); if (previous) return previous;
+      const current = page(resolved.row);
       let content: Page["content"];
       if (operation === "append") content = [...current.content, ...data.blocks];
       else {
@@ -425,6 +482,8 @@ export class RaspberryService {
       await forgetDatabases(sql, scope.databaseIds, all);
       const slots = all.map((_, index) => `$${index + 1}`).join(",");
       await sql.query(`UPDATE pages SET parent_id=NULL WHERE parent_id IN (${slots}) AND deleted_at IS NULL`, all);
+      await sql.query(`DELETE FROM page_shares WHERE page_id IN (${slots})`, all);
+      await sql.query(`DELETE FROM public_shares WHERE page_id IN (${slots})`, all);
       await sql.query(`DELETE FROM revisions WHERE page_id IN (${slots})`, all);
       await sql.query(`DELETE FROM pages WHERE id IN (${slots})`, all);
       return { ids: all };
@@ -440,6 +499,8 @@ export class RaspberryService {
       const scope = await databaseScope(sql, ids);
       await forgetDatabases(sql, scope.databaseIds, ids);
       await sql.query(`UPDATE pages SET parent_id=NULL WHERE workspace_id=$1 AND parent_id IN (${trashed}) AND deleted_at IS NULL`, [actor.workspaceId]);
+      await sql.query(`DELETE FROM page_shares WHERE page_id IN (${trashed})`, [actor.workspaceId]);
+      await sql.query(`DELETE FROM public_shares WHERE page_id IN (${trashed})`, [actor.workspaceId]);
       await sql.query(`DELETE FROM revisions WHERE page_id IN (${trashed})`, [actor.workspaceId]);
       await sql.query(`DELETE FROM pages WHERE workspace_id=$1 AND deleted_at IS NOT NULL`, [actor.workspaceId]);
       return { ids };
@@ -447,13 +508,13 @@ export class RaspberryService {
   }
   history(actor: Actor, id: string): Promise<Revision[]> {
     return this.database.transaction(async (sql) => {
-      await access(sql, actor); await find(sql, actor, id);
+      await resolvePageAccess(sql, actor, id);
       return (await sql.query("SELECT * FROM revisions WHERE page_id=$1 ORDER BY revision DESC LIMIT 30", [id])).map((row) => ({ revision: Number(row.revision), createdAt: String(row.created_at), clientId: String(row.client_id), title: JSON.parse(String(row.snapshot)).title }));
     });
   }
   revision(actor: Actor, id: string, version: number): Promise<Page> {
     return this.database.transaction(async (sql) => {
-      await access(sql, actor); await find(sql, actor, id);
+      await resolvePageAccess(sql, actor, id);
       const [row] = await sql.query("SELECT snapshot FROM revisions WHERE page_id=$1 AND revision=$2", [id, version]);
       if (!row) throw new AppError(404, "not_found", "That revision is unavailable.");
       return JSON.parse(String(row.snapshot));

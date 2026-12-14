@@ -7,6 +7,7 @@ import { extname, join } from "node:path";
 import { accessMode } from "./access";
 import type { Database } from "./database";
 import { AppError, type Actor } from "./service";
+import { actorHasFileAccess } from "./shares";
 import { blobKey, blobs, incomingKey, isIncomingKey, storageConfigured, uploadsDir, type BlobStore } from "./storage";
 import { DIRECT_UPLOAD_THRESHOLD } from "../lib/upload-limits";
 
@@ -320,17 +321,21 @@ export class FileStore {
 
   async find(actor: Actor, id: string): Promise<Record<string, unknown> | undefined> {
     if (!UUID.test(id)) return undefined;
-    return this.database.transaction(async (sql) =>
-      (await sql.query("SELECT id, sha256, name, mime, size FROM files WHERE id=$1 AND workspace_id=$2", [id, actor.workspaceId]))[0],
-    );
+    return this.database.transaction(async (sql) => {
+      const [own] = await sql.query("SELECT id, workspace_id, sha256, name, mime, size FROM files WHERE id=$1 AND workspace_id=$2", [id, actor.workspaceId]);
+      if (own) return own;
+      const [foreign] = await sql.query("SELECT id, workspace_id, sha256, name, mime, size FROM files WHERE id=$1", [id]);
+      if (!foreign) return undefined;
+      if (await actorHasFileAccess(sql, actor, id, String(foreign.workspace_id))) return foreign;
+      return undefined;
+    });
   }
 
-  /** Serve the bytes, honouring a single range so video and audio can seek. */
-  async serve(actor: Actor, id: string, rangeHeader: string | null, download = false): Promise<Response> {
-    const row = await this.find(actor, id);
+  /** Serve the bytes for a verified file row, honouring a single range so video and audio can seek. */
+  private async serveRow(row: Record<string, unknown> | undefined, rangeHeader: string | null, download = false): Promise<Response> {
     if (!row) throw new AppError(404, "not_found", "That file is no longer available.");
     const store = this.storage();
-    const key = blobKey(actor.workspaceId, String(row.sha256));
+    const key = blobKey(String(row.workspace_id), String(row.sha256));
     if (!(await store.head(key))) throw new AppError(404, "not_found", "That file is no longer available.");
 
     const total = Number(row.size);
@@ -368,5 +373,20 @@ export class FileStore {
     headers.set("Content-Length", String(range.end - range.start + 1));
     headers.set("Content-Range", `bytes ${range.start}-${range.end}/${total}`);
     return new Response(bytes, { status: 206, headers });
+  }
+
+  /** Serve the bytes for an authenticated actor (own workspace or shared page). */
+  async serve(actor: Actor, id: string, rangeHeader: string | null, download = false): Promise<Response> {
+    const row = await this.find(actor, id);
+    return this.serveRow(row, rangeHeader, download);
+  }
+
+  /** Serve the bytes by id alone — only call after verifying public-link authorization. */
+  async serveById(id: string, rangeHeader: string | null, download = false): Promise<Response> {
+    if (!UUID.test(id)) throw new AppError(404, "not_found", "That file is no longer available.");
+    const row = await this.database.transaction(async (sql) =>
+      (await sql.query("SELECT id, workspace_id, sha256, name, mime, size FROM files WHERE id=$1", [id]))[0],
+    );
+    return this.serveRow(row, rangeHeader, download);
   }
 }

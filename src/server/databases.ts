@@ -10,28 +10,22 @@ import {
   patchRowSchema,
   patchViewSchema,
   primaryPropertyId,
-  propertyTypeSchema,
   reorderRowsSchema,
   rowMutationSchema,
   titlePropertyMetaSchema,
-  titlePropertyWith,
   viewConfigSchema,
-  viewTypeSchema,
   type CellValue,
   type DatabasePayload,
-  type PropertyDef,
   type PropertyType,
-  type RowDef,
   type TitlePropertyMeta,
-  type ViewDef,
-  type ViewType,
 } from "../lib/database/types";
 import { resolveProperty, type PropertyTypeSpec } from "../lib/database/properties";
 import { convertCell } from "../lib/database/convert";
-import { applyFormulas } from "../lib/database/formula";
 import { pruneOptionValue } from "../lib/database/property-types/groups";
 import type { Database, Sql } from "./database";
+import { dbText as text, mapProperty as property, mapTitleMeta as titleMeta, readDatabasePayload, readPropertyConfig as readConfig, readViewConfig } from "./database-read";
 import { AppError, access, databaseScope, fingerprint, receipt, remember, type Actor } from "./service";
+import { listAccessibleForeignPages, resolvePageAccess } from "./shares";
 
 /**
  * Databases — the server side of B38.
@@ -47,97 +41,79 @@ import { AppError, access, databaseScope, fingerprint, receipt, remember, type A
  *   • a row is a page with `database_id` set, and its primary property is `title`.
  */
 
-type Row = Record<string, unknown>;
-
-function text(value: unknown): string { return value === null || value === undefined ? "" : String(value); }
-
-/* Config is JSON written by whatever build was current at the time. Reading it through
-   the type's schema and falling back to that type's defaults means a config an older
-   build cannot parse degrades to "no settings" instead of making the database
-   unopenable — the alternative is a 500 that loses the table because one column had an
-   unrecognised key. Unknown keys are merged back in so a newer build's settings survive
-   a round trip through this one. */
-function readConfig(type: PropertyType, raw: unknown): Record<string, unknown> {
-  let stored: Record<string, unknown> = {};
-  try {
-    const parsed: unknown = typeof raw === "string" ? JSON.parse(raw) : raw;
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) stored = parsed as Record<string, unknown>;
-  } catch { stored = {}; }
-  const known = configSchemas[type].safeParse(stored);
-  return { ...stored, ...(known.success ? (known.data as Record<string, unknown>) : {}) };
-}
-
-function readViewConfig(raw: unknown): ViewDef["config"] {
-  let stored: Record<string, unknown> = {};
-  try {
-    const parsed: unknown = typeof raw === "string" ? JSON.parse(raw) : raw;
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) stored = parsed as Record<string, unknown>;
-  } catch { stored = {}; }
-  const known = viewConfigSchema.safeParse(stored);
-  return known.success ? known.data : { ...defaultViewConfig };
-}
-
-function property(row: Row): PropertyDef {
-  const type = propertyTypeSchema.catch("text").parse(row.type) as PropertyType;
-  const icon = text(row.icon);
-  return {
-    id: text(row.id),
-    name: text(row.name),
-    type,
-    config: readConfig(type, row.config),
-    position: Number(row.position ?? 0),
-    /* Absent rather than "" so the editor's type default applies. */
-    ...(icon ? { icon } : {}),
-  };
-}
-
-/** The primary property's name and icon, as stored on the database row. */
-function titleMeta(raw: unknown): TitlePropertyMeta {
-  let stored: Record<string, unknown> = {};
-  try {
-    const parsed: unknown = typeof raw === "string" ? JSON.parse(raw) : raw;
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) stored = parsed as Record<string, unknown>;
-  } catch { stored = {}; }
-  const known = titlePropertyMetaSchema.safeParse(stored);
-  return known.success ? known.data : {};
-}
-
-function view(row: Row): ViewDef {
-  const type = viewTypeSchema.catch("table").parse(row.type) as ViewType;
-  return { id: text(row.id), name: text(row.name), type, config: readViewConfig(row.config), position: Number(row.position ?? 0) };
-}
-
 /* The three types whose values are *ids into the property's config*. Deleting one of
    those ids is a config write that also orphans cells, which is why `patchProperty`
    prunes them — see the note there. */
 const optionPropertyTypes = new Set<PropertyType>(["select", "multiSelect", "status"]);
+type Row = Record<string, unknown>;
 
 export class DatabaseService {
   constructor(private readonly database: Database) {}
 
-  /* Every database read and write starts here: one row, scoped to the workspace, that
-     the rest of the method can trust. Same shape as the page service's `find`. */
-  private async load(sql: Sql, actor: Actor, id: string): Promise<Row> {
-    const [row] = await sql.query("SELECT * FROM databases WHERE id=$1 AND workspace_id=$2", [id, actor.workspaceId]);
+  /* Every database read and write starts here: one row, scoped to the workspace (or to
+     an accessible shared page), that the rest of the method can trust. */
+  private async load(sql: Sql, actor: Actor, id: string, write = false): Promise<{ row: Row; workspaceId: string }> {
+    const membershipRole = await access(sql, actor);
+    const [row] = await sql.query("SELECT * FROM databases WHERE id=$1", [id]);
     if (!row) throw new AppError(404, "not_found", "This database is unavailable.");
-    return row;
+
+    const workspaceId = text(row.workspace_id);
+    if (workspaceId === actor.workspaceId) {
+      if (write && membershipRole === "viewer") {
+        throw new AppError(403, "forbidden", "You do not have permission for this workspace.");
+      }
+      return { row, workspaceId };
+    }
+
+    if (row.page_id) {
+      try {
+        const resolved = await resolvePageAccess(sql, actor, text(row.page_id));
+        if (write && !resolved.access.canEdit) {
+          throw new AppError(403, "forbidden", "You have view-only access to this database.");
+        }
+        return { row, workspaceId: resolved.access.ownerWorkspaceId };
+      } catch (error) {
+        if (error instanceof AppError && error.code === "forbidden") throw error;
+      }
+    }
+
+    const { pages, databaseIds } = await listAccessibleForeignPages(sql, actor.userId, actor.workspaceId);
+    if (databaseIds.includes(id)) {
+      const canEdit = pages.some((entry) => {
+        if (text(entry.row.workspace_id) !== workspaceId || entry.role !== "editor") return false;
+        try { return text(entry.row.content).includes(id); } catch { return false; }
+      });
+      if (write && !canEdit) {
+        throw new AppError(403, "forbidden", "You have view-only access to this database.");
+      }
+      return { row, workspaceId };
+    }
+
+    throw new AppError(404, "not_found", "This database is unavailable.");
+  }
+
+  private ownerActor(actor: Actor, workspaceId: string): Actor {
+    return workspaceId === actor.workspaceId ? actor : { ...actor, workspaceId };
   }
 
   async create(actor: Actor, input: unknown): Promise<DatabasePayload> {
     const data = createDatabaseSchema.parse(input);
     const hash = fingerprint("database:create", data);
     return this.database.transaction(async (sql) => {
-      await access(sql, actor, true);
-      const replay = await receipt<DatabasePayload>(sql, actor, data.mutationId, hash);
-      if (replay) return replay;
+      let targetActor = actor;
       if (data.pageId) {
-        const [owner] = await sql.query("SELECT id FROM pages WHERE id=$1 AND workspace_id=$2 AND deleted_at IS NULL", [data.pageId, actor.workspaceId]);
-        if (!owner) throw new AppError(404, "not_found", "That page is unavailable.");
+        const resolved = await resolvePageAccess(sql, actor, data.pageId);
+        if (!resolved.access.canEdit) throw new AppError(403, "forbidden", "You have view-only access to this page.");
+        targetActor = this.ownerActor(actor, resolved.access.ownerWorkspaceId);
+      } else {
+        await access(sql, actor, true);
       }
+      const replay = await receipt<DatabasePayload>(sql, targetActor, data.mutationId, hash);
+      if (replay) return replay;
       const id = randomUUID(), now = new Date().toISOString();
       await sql.query(
         "INSERT INTO databases(id,workspace_id,page_id,title,icon,revision,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
-        [id, actor.workspaceId, data.pageId, data.title, "database", 1, now, now],
+        [id, targetActor.workspaceId, data.pageId, data.title, "database", 1, now, now],
       );
       /* The wishlist's first item is the table view, so a new database opens on one.
          Later views are added beside it as tabs. */
@@ -145,16 +121,16 @@ export class DatabaseService {
         "INSERT INTO database_views(id,database_id,name,type,config,position,created_at) VALUES($1,$2,$3,$4,$5,$6,$7)",
         [randomUUID(), id, "Table", "table", JSON.stringify(defaultViewConfig), 0, now],
       );
-      const result = await this.read(sql, actor, id);
-      await remember(sql, actor, data.mutationId, hash, result);
+      const result = await this.read(sql, id);
+      await remember(sql, targetActor, data.mutationId, hash, result);
       return result;
     });
   }
 
   async get(actor: Actor, id: string): Promise<DatabasePayload> {
     return this.database.transaction(async (sql) => {
-      await access(sql, actor);
-      return this.read(sql, actor, id);
+      const { row } = await this.load(sql, actor, id, false);
+      return readDatabasePayload(sql, row);
     });
   }
 
@@ -162,18 +138,18 @@ export class DatabaseService {
     const data = patchDatabaseSchema.parse(input);
     const hash = fingerprint(`database:patch:${id}`, data);
     return this.database.transaction(async (sql) => {
-      await access(sql, actor, true);
-      const replay = await receipt<DatabasePayload>(sql, actor, data.mutationId, hash);
+      const { row, workspaceId } = await this.load(sql, actor, id, true);
+      const owner = this.ownerActor(actor, workspaceId);
+      const replay = await receipt<DatabasePayload>(sql, owner, data.mutationId, hash);
       if (replay) return replay;
-      const row = await this.load(sql, actor, id);
       if (Number(row.revision) !== data.expectedRevision) throw new AppError(409, "revision_conflict", "This database changed. Reload before editing its structure.");
       const now = new Date().toISOString();
       await sql.query(
         "UPDATE databases SET title=$1,icon=$2,revision=revision+1,updated_at=$3 WHERE id=$4",
         [data.title ?? text(row.title), data.icon ?? text(row.icon), now, id],
       );
-      const result = await this.read(sql, actor, id);
-      await remember(sql, actor, data.mutationId, hash, result);
+      const result = await this.read(sql, id);
+      await remember(sql, owner, data.mutationId, hash, result);
       return result;
     });
   }
@@ -194,10 +170,10 @@ export class DatabaseService {
     const data = createPropertySchema.parse(input);
     const hash = fingerprint(`database:property:create:${id}`, data);
     return this.database.transaction(async (sql) => {
-      await access(sql, actor, true);
-      const replay = await receipt<DatabasePayload>(sql, actor, data.mutationId, hash);
+      const { workspaceId } = await this.load(sql, actor, id, true);
+      const owner = this.ownerActor(actor, workspaceId);
+      const replay = await receipt<DatabasePayload>(sql, owner, data.mutationId, hash);
       if (replay) return replay;
-      await this.load(sql, actor, id);
       /* The type's own schema validates the config, not the caller's optimism: a
          property row that cannot be parsed back is a column that cannot render,
          and it would fail on every read afterwards rather than once here. */
@@ -210,8 +186,8 @@ export class DatabaseService {
         [randomUUID(), id, data.name, data.type, JSON.stringify(config.data), Number(top?.top ?? -1) + 1, now, data.icon ?? null],
       );
       await sql.query("UPDATE databases SET revision=revision+1,updated_at=$1 WHERE id=$2", [now, id]);
-      const result = await this.read(sql, actor, id);
-      await remember(sql, actor, data.mutationId, hash, result);
+      const result = await this.read(sql, id);
+      await remember(sql, owner, data.mutationId, hash, result);
       return result;
     });
   }
@@ -220,10 +196,10 @@ export class DatabaseService {
     const data = patchPropertySchema.parse(input);
     const hash = fingerprint(`database:property:patch:${id}:${propertyId}`, data);
     return this.database.transaction(async (sql) => {
-      await access(sql, actor, true);
-      const replay = await receipt<DatabasePayload>(sql, actor, data.mutationId, hash);
+      const { workspaceId } = await this.load(sql, actor, id, true);
+      const owner = this.ownerActor(actor, workspaceId);
+      const replay = await receipt<DatabasePayload>(sql, owner, data.mutationId, hash);
       if (replay) return replay;
-      await this.load(sql, actor, id);
       const now = new Date().toISOString();
       /* The primary property is not a row in `database_properties` — its values are
          `pages.title`. Renaming it to "Task" and giving it an icon therefore writes to
@@ -239,8 +215,8 @@ export class DatabaseService {
           icon: data.icon ?? existing.icon,
         };
         await sql.query("UPDATE databases SET title_property=$1,revision=revision+1,updated_at=$2 WHERE id=$3", [JSON.stringify(next), now, id]);
-        const result = await this.read(sql, actor, id);
-        await remember(sql, actor, data.mutationId, hash, result);
+        const result = await this.read(sql, id);
+        await remember(sql, owner, data.mutationId, hash, result);
         return result;
       }
       const [row] = await sql.query("SELECT * FROM database_properties WHERE id=$1 AND database_id=$2", [propertyId, id]);
@@ -319,8 +295,8 @@ export class DatabaseService {
         }
       }
       await sql.query("UPDATE databases SET revision=revision+1,updated_at=$1 WHERE id=$2", [now, id]);
-      const result = await this.read(sql, actor, id);
-      await remember(sql, actor, data.mutationId, hash, result);
+      const result = await this.read(sql, id);
+      await remember(sql, owner, data.mutationId, hash, result);
       return result;
     });
   }
@@ -339,10 +315,10 @@ export class DatabaseService {
     const data = patchViewSchema.parse(input);
     const hash = fingerprint(`database:view:patch:${id}:${viewId}`, data);
     return this.database.transaction(async (sql) => {
-      await access(sql, actor, true);
-      const replay = await receipt<DatabasePayload>(sql, actor, data.mutationId, hash);
+      const { workspaceId } = await this.load(sql, actor, id, true);
+      const owner = this.ownerActor(actor, workspaceId);
+      const replay = await receipt<DatabasePayload>(sql, owner, data.mutationId, hash);
       if (replay) return replay;
-      await this.load(sql, actor, id);
       const [row] = await sql.query("SELECT * FROM database_views WHERE id=$1 AND database_id=$2", [viewId, id]);
       if (!row) throw new AppError(404, "not_found", "That view is unavailable.");
       /* Merged, not replaced. The client sends only what changed — one width, one
@@ -354,8 +330,8 @@ export class DatabaseService {
         ? previous
         : viewConfigSchema.parse({ ...previous, ...(data.config as Record<string, unknown>) });
       await sql.query("UPDATE database_views SET name=$1,config=$2 WHERE id=$3", [data.name ?? text(row.name), JSON.stringify(config), viewId]);
-      const result = await this.read(sql, actor, id);
-      await remember(sql, actor, data.mutationId, hash, result);
+      const result = await this.read(sql, id);
+      await remember(sql, owner, data.mutationId, hash, result);
       return result;
     });
   }
@@ -363,10 +339,10 @@ export class DatabaseService {
   async deleteProperty(actor: Actor, id: string, propertyId: string, mutationId: string): Promise<DatabasePayload> {
     const hash = fingerprint(`database:property:delete:${id}:${propertyId}`, { mutationId });
     return this.database.transaction(async (sql) => {
-      await access(sql, actor, true);
-      const replay = await receipt<DatabasePayload>(sql, actor, mutationId, hash);
+      const { workspaceId } = await this.load(sql, actor, id, true);
+      const owner = this.ownerActor(actor, workspaceId);
+      const replay = await receipt<DatabasePayload>(sql, owner, mutationId, hash);
       if (replay) return replay;
-      await this.load(sql, actor, id);
       const [row] = await sql.query("SELECT id FROM database_properties WHERE id=$1 AND database_id=$2", [propertyId, id]);
       if (!row) throw new AppError(404, "not_found", "That property is unavailable.");
       /* Cells first, in the same transaction, or the column's values would outlive
@@ -375,8 +351,8 @@ export class DatabaseService {
       await sql.query("DELETE FROM database_properties WHERE id=$1", [propertyId]);
       const now = new Date().toISOString();
       await sql.query("UPDATE databases SET revision=revision+1,updated_at=$1 WHERE id=$2", [now, id]);
-      const result = await this.read(sql, actor, id);
-      await remember(sql, actor, mutationId, hash, result);
+      const result = await this.read(sql, id);
+      await remember(sql, owner, mutationId, hash, result);
       return result;
     });
   }
@@ -389,20 +365,20 @@ export class DatabaseService {
     const data = createRowSchema.parse(input);
     const hash = fingerprint(`database:row:create:${id}`, data);
     return this.database.transaction(async (sql) => {
-      await access(sql, actor, true);
-      const replay = await receipt<DatabasePayload>(sql, actor, data.mutationId, hash);
+      const { workspaceId } = await this.load(sql, actor, id, true);
+      const owner = this.ownerActor(actor, workspaceId);
+      const replay = await receipt<DatabasePayload>(sql, owner, data.mutationId, hash);
       if (replay) return replay;
-      await this.load(sql, actor, id);
       const position = data.after ? await this.slotAfter(sql, id, data.after) : await this.slotAtEnd(sql, id);
       const now = new Date().toISOString();
       /* A row *is* a page: same table, `database_id` set, an empty document body. It
          inherits trash, search, links and revision history for free. */
       await sql.query(
         "INSERT INTO pages(id,workspace_id,parent_id,title,icon,content,plain_text,created_at,updated_at,position,database_id) VALUES($1,$2,NULL,$3,$4,$5,$6,$7,$7,$8,$9)",
-        [randomUUID(), actor.workspaceId, data.title, "file", "[]", "", now, position, id],
+        [randomUUID(), workspaceId, data.title, "file", "[]", "", now, position, id],
       );
-      const result = await this.read(sql, actor, id);
-      await remember(sql, actor, data.mutationId, hash, result);
+      const result = await this.read(sql, id);
+      await remember(sql, owner, data.mutationId, hash, result);
       return result;
     });
   }
@@ -455,21 +431,21 @@ export class DatabaseService {
     const data = rowMutationSchema.parse(input);
     const hash = fingerprint(`database:row:duplicate:${id}:${rowId}`, data);
     return this.database.transaction(async (sql) => {
-      await access(sql, actor, true);
-      const replay = await receipt<DatabasePayload>(sql, actor, data.mutationId, hash);
+      const { workspaceId } = await this.load(sql, actor, id, true);
+      const owner = this.ownerActor(actor, workspaceId);
+      const replay = await receipt<DatabasePayload>(sql, owner, data.mutationId, hash);
       if (replay) return replay;
-      await this.load(sql, actor, id);
       const source = await this.rowOf(sql, id, rowId);
       const position = await this.slotAfter(sql, id, rowId);
       const copyId = randomUUID();
       const now = new Date().toISOString();
       await sql.query(
         "INSERT INTO pages(id,workspace_id,parent_id,title,icon,content,plain_text,created_at,updated_at,position,database_id) VALUES($1,$2,NULL,$3,$4,$5,$6,$7,$7,$8,$9)",
-        [copyId, actor.workspaceId, text(source.title), text(source.icon), text(source.content), text(source.plain_text), now, position, id],
+        [copyId, workspaceId, text(source.title), text(source.icon), text(source.content), text(source.plain_text), now, position, id],
       );
       await sql.query("INSERT INTO database_cells(row_id,property_id,value,updated_at) SELECT $1,property_id,value,$3 FROM database_cells WHERE row_id=$2", [copyId, rowId, now]);
-      const result = await this.read(sql, actor, id);
-      await remember(sql, actor, data.mutationId, hash, result);
+      const result = await this.read(sql, id);
+      await remember(sql, owner, data.mutationId, hash, result);
       return result;
     });
   }
@@ -491,20 +467,20 @@ export class DatabaseService {
     const data = rowMutationSchema.parse(input);
     const hash = fingerprint(`database:row:trash:${id}:${rowId}`, data);
     return this.database.transaction(async (sql) => {
-      await access(sql, actor, true);
-      const replay = await receipt<DatabasePayload>(sql, actor, data.mutationId, hash);
+      const { workspaceId } = await this.load(sql, actor, id, true);
+      const owner = this.ownerActor(actor, workspaceId);
+      const replay = await receipt<DatabasePayload>(sql, owner, data.mutationId, hash);
       if (replay) return replay;
-      await this.load(sql, actor, id);
       await this.rowOf(sql, id, rowId);
-      const tree = (await sql.query("WITH RECURSIVE tree AS (SELECT id FROM pages WHERE id=$1 AND workspace_id=$2 UNION ALL SELECT p.id FROM pages p JOIN tree t ON p.parent_id=t.id WHERE p.workspace_id=$2) SELECT id FROM tree", [rowId, actor.workspaceId])).map((item) => String(item.id));
+      const tree = (await sql.query("WITH RECURSIVE tree AS (SELECT id FROM pages WHERE id=$1 AND workspace_id=$2 UNION ALL SELECT p.id FROM pages p JOIN tree t ON p.parent_id=t.id WHERE p.workspace_id=$2) SELECT id FROM tree", [rowId, workspaceId])).map((item) => String(item.id));
       const scope = await databaseScope(sql, tree);
       const ids = [...new Set([...tree, ...scope.rowIds])];
       const now = new Date().toISOString();
       const batch = randomUUID();
       const slots = ids.map((_, index) => `$${index + 3}`).join(",");
-      await sql.query(`UPDATE pages SET deleted_at=$1, trash_batch=$2 WHERE workspace_id=$${ids.length + 3} AND deleted_at IS NULL AND id IN (${slots})`, [now, batch, ...ids, actor.workspaceId]);
-      const result = await this.read(sql, actor, id);
-      await remember(sql, actor, data.mutationId, hash, result);
+      await sql.query(`UPDATE pages SET deleted_at=$1, trash_batch=$2 WHERE workspace_id=$${ids.length + 3} AND deleted_at IS NULL AND id IN (${slots})`, [now, batch, ...ids, workspaceId]);
+      const result = await this.read(sql, id);
+      await remember(sql, owner, data.mutationId, hash, result);
       return result;
     });
   }
@@ -519,10 +495,10 @@ export class DatabaseService {
     const data = reorderRowsSchema.parse(input);
     const hash = fingerprint(`database:row:order:${id}`, data);
     return this.database.transaction(async (sql) => {
-      await access(sql, actor, true);
-      const replay = await receipt<DatabasePayload>(sql, actor, data.mutationId, hash);
+      const { workspaceId } = await this.load(sql, actor, id, true);
+      const owner = this.ownerActor(actor, workspaceId);
+      const replay = await receipt<DatabasePayload>(sql, owner, data.mutationId, hash);
       if (replay) return replay;
-      await this.load(sql, actor, id);
       /* A repeated id would make the requested order ambiguous, which is a row that
          silently jumps from somewhere the caller never named. That is a caller bug,
          and a 400 is how it hears about it. */
@@ -537,8 +513,8 @@ export class DatabaseService {
       for (const [index, rowId] of next.entries()) {
         await sql.query("UPDATE pages SET position=$1 WHERE id=$2", [index, rowId]);
       }
-      const result = await this.read(sql, actor, id);
-      await remember(sql, actor, data.mutationId, hash, result);
+      const result = await this.read(sql, id);
+      await remember(sql, owner, data.mutationId, hash, result);
       return result;
     });
   }
@@ -547,10 +523,10 @@ export class DatabaseService {
     const data = patchRowSchema.parse(input);
     const hash = fingerprint(`database:row:patch:${id}:${rowId}`, data);
     return this.database.transaction(async (sql) => {
-      await access(sql, actor, true);
-      const replay = await receipt<DatabasePayload>(sql, actor, data.mutationId, hash);
+      const { workspaceId } = await this.load(sql, actor, id, true);
+      const owner = this.ownerActor(actor, workspaceId);
+      const replay = await receipt<DatabasePayload>(sql, owner, data.mutationId, hash);
       if (replay) return replay;
-      await this.load(sql, actor, id);
       const [row] = await sql.query("SELECT id FROM pages WHERE id=$1 AND database_id=$2 AND deleted_at IS NULL", [rowId, id]);
       if (!row) throw new AppError(404, "not_found", "That row is unavailable.");
       const now = new Date().toISOString();
@@ -568,27 +544,14 @@ export class DatabaseService {
       for (const [propertyId, raw] of Object.entries(data.cells ?? {})) {
         const [prop] = await sql.query("SELECT type,config FROM database_properties WHERE id=$1 AND database_id=$2", [propertyId, id]);
         if (!prop) throw new AppError(404, "not_found", "That property is unavailable.");
-        const def = property(prop as Row);
+        const def = property(prop as Record<string, unknown>);
         const spec = resolveProperty(def) as PropertyTypeSpec;
-        /* `readOnly` and `derived` are promises the type modules already make —
-           `created-time` says "nobody can claim it was created at a time it was not",
-           `button` says "the write path refuses a value rather", `formula` says "there
-           is no `database_cells` row". Until this guard existed none of that was true:
-           the write path coerced and stored whatever it was given, so a formula column
-           could be typed into and would then display the typed value as if the
-           expression had produced it. Refusing here — loudly, before any write — is
-           what makes those three comments honest. It is checked per cell rather than on
-           the request because one request can carry writable and unwritable columns. */
         if (spec.derived) {
           throw new AppError(400, "property_is_computed", `"${def.name}" is computed from other properties and cannot be edited.`);
         }
         if (spec.readOnly) {
           throw new AppError(400, "property_is_read_only", `"${def.name}" is set by Raspberry and cannot be edited.`);
         }
-        /* The value is normalised by the property's own `coerce` — the same function
-           the editor and the tests use — so "1 234,50" and 1234.5 cannot both end up
-           stored in a number column. Empty becomes *no row*, one representation of
-           "nothing" for sorts, filters and exports to agree on. */
         const value = spec.coerce(raw, def.config);
         if (value === null) await sql.query("DELETE FROM database_cells WHERE row_id=$1 AND property_id=$2", [rowId, propertyId]);
         else {
@@ -599,73 +562,15 @@ export class DatabaseService {
         }
       }
       await sql.query("UPDATE databases SET updated_at=$1 WHERE id=$2", [now, id]);
-      const result = await this.read(sql, actor, id);
-      await remember(sql, actor, data.mutationId, hash, result);
+      const result = await this.read(sql, id);
+      await remember(sql, owner, data.mutationId, hash, result);
       return result;
     });
   }
 
-  /* Reads the whole aggregate: the database, its properties, its views and its rows
-     with their cells. One transaction, so a table can never render a property it has
-     no values for. At personal scale this is a handful of queries over a few hundred
-     rows; the row-set pipeline narrows and windows it client-side, which is what keeps
-     every future view consistent. */
-  private async read(sql: Sql, actor: Actor, id: string): Promise<DatabasePayload> {
-    const row = await this.load(sql, actor, id);
-    const properties = (await sql.query("SELECT * FROM database_properties WHERE database_id=$1 ORDER BY position,created_at,id", [id])).map(property);
-    const views = (await sql.query("SELECT * FROM database_views WHERE database_id=$1 ORDER BY position,created_at,id", [id])).map(view);
-    /* Formula columns are computed here, once per read, against the rows this payload
-       is about to carry: the table, the filters, the sorts, the MCP export and the
-       API's own JSON all then read `cells[id]` and none of them needs a second path.
-       Nothing is written — `derived` is the promise that a formula cell has no
-       `database_cells` row. */
-    const rows = applyFormulas(properties, await this.rows(sql, id));
-    return {
-      id: text(row.id),
-      pageId: row.page_id ? text(row.page_id) : null,
-      title: text(row.title),
-      icon: text(row.icon) || "database",
-      revision: Number(row.revision ?? 1),
-      titleProperty: titlePropertyWith(titleMeta(row.title_property)),
-      properties,
-      views: views.length ? views : [{
-        id: "", name: "Table", type: "table", position: 0, config: { ...defaultViewConfig },
-      }],
-      rows,
-      createdAt: text(row.created_at),
-      updatedAt: text(row.updated_at),
-    };
-  }
-
-  /* Rows are pages. `deleted_at IS NULL` keeps a trashed row out of its own table while
-     it sits in the trash, which is the same rule the sidebar follows. */
-  private async rows(sql: Sql, databaseId: string): Promise<RowDef[]> {
-    const pages = await sql.query(
-      "SELECT id,title,icon,position,created_at,updated_at FROM pages WHERE database_id=$1 AND deleted_at IS NULL ORDER BY position,created_at,id",
-      [databaseId],
-    );
-    if (!pages.length) return [];
-    /* Joined back through pages rather than collecting ids into an IN list: the list
-       would have to be built with one placeholder per row. */
-    const cells = await sql.query(
-      "SELECT c.row_id,c.property_id,c.value FROM database_cells c JOIN pages p ON p.id=c.row_id WHERE p.database_id=$1",
-      [databaseId],
-    );
-    const byRow = new Map<string, Record<string, CellValue>>();
-    for (const cell of cells) {
-      const rowId = text(cell.row_id);
-      const bucket = byRow.get(rowId) ?? {};
-      try { bucket[text(cell.property_id)] = JSON.parse(text(cell.value)) as CellValue; } catch { /* a corrupt cell reads as empty */ }
-      byRow.set(rowId, bucket);
-    }
-    return pages.map((item) => ({
-      id: text(item.id),
-      title: text(item.title),
-      icon: text(item.icon),
-      cells: byRow.get(text(item.id)) ?? {},
-      createdAt: text(item.created_at),
-      updatedAt: text(item.updated_at),
-      position: Number(item.position ?? 0),
-    }));
+  private async read(sql: Sql, id: string): Promise<DatabasePayload> {
+    const [row] = await sql.query("SELECT * FROM databases WHERE id=$1", [id]);
+    if (!row) throw new AppError(404, "not_found", "This database is unavailable.");
+    return readDatabasePayload(sql, row);
   }
 }

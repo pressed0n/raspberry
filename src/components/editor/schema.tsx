@@ -4,6 +4,7 @@ import { BlockNoteSchema, defaultBlockSpecs, getDefaultEmojiPickerItems, type Bl
 import { createReactBlockSpec } from "@blocknote/react";
 import { ArrowDown, ArrowUpRight, FileText, Link2, LoaderCircle } from "lucide-react";
 import { type Page, type PageSummary } from "@/lib/document";
+import type { DatabasePayload } from "@/lib/database/types";
 import { request } from "@/lib/api-client";
 import { EditorDialog } from "./dialog";
 import { FrameMenu } from "./object-menu";
@@ -11,7 +12,17 @@ import { type AnyBlock } from "./selection";
 import { createVideoBlock } from "./media-video";
 import { DatabaseBlock } from "../database/database-block";
 
-export type EditorBridge = { pageId: string; pages: PageSummary[]; onOpenPage: (id: string) => Promise<void>; onPagesChanged: () => Promise<unknown>; onError: (message: string) => void; onChooseEmoji?: (blockId: string) => void };
+export type EditorBridge = {
+  pageId: string;
+  pages: PageSummary[];
+  onOpenPage: (id: string) => Promise<void>;
+  onPagesChanged: () => Promise<unknown>;
+  onError: (message: string) => void;
+  onChooseEmoji?: (blockId: string) => void;
+  readOnly?: boolean;
+  publicToken?: string;
+  publicDatabases?: Record<string, DatabasePayload>;
+};
 /** Longest page title a one-line page reference prints before ellipsising. */
 const PAGE_LINK_TITLE_LIMIT = 30;
 export const EditorBridgeContext = createContext<EditorBridge | null>(null);
@@ -37,15 +48,21 @@ const createCalloutBlock = createReactBlockSpec({ type: "callout", propSchema: {
             the callout itself. The grip and the emoji share the first line, so
             nothing about the callout's height depends on which is showing. */}
         <div className="callout-controls" contentEditable={false}>
-          <button
-            className="callout-emoji"
-            aria-label="Change callout emoji"
-            onMouseDown={(event) => { event.preventDefault(); event.stopPropagation(); }}
-            onClick={(event) => { event.preventDefault(); event.stopPropagation(); bridge?.onChooseEmoji?.(block.id); }}
-          >
-            {block.props.emoji}
-          </button>
-          <FrameMenu editor={editor as BlockNoteEditor<any, any, any>} block={block as unknown as AnyBlock} />
+          {bridge?.readOnly ? (
+            <span className="callout-emoji" aria-hidden>{block.props.emoji}</span>
+          ) : (
+            <>
+              <button
+                className="callout-emoji"
+                aria-label="Change callout emoji"
+                onMouseDown={(event) => { event.preventDefault(); event.stopPropagation(); }}
+                onClick={(event) => { event.preventDefault(); event.stopPropagation(); bridge?.onChooseEmoji?.(block.id); }}
+              >
+                {block.props.emoji}
+              </button>
+              <FrameMenu editor={editor as BlockNoteEditor<any, any, any>} block={block as unknown as AnyBlock} />
+            </>
+          )}
         </div>
         <div className="callout-body" ref={slotRef} />
       </div>
@@ -57,7 +74,21 @@ const createColumnBlock = createReactBlockSpec({ type: "column", propSchema: {},
   renderFrame: ({ slotRef }) => <div className="raspberry-column" ref={slotRef} />,
 });
 const createColumnsBlock = createReactBlockSpec({ type: "columns", propSchema: {}, content: "none", layoutOnly: true, children: { allow: ["column"], min: 2 } }, {
-  renderFrame: ({ block, editor, slotRef }) => <div className="raspberry-columns-frame"><div className="raspberry-columns" style={{ gridTemplateColumns: `repeat(${block.children.length}, minmax(0, 1fr))` }} ref={slotRef} /><div contentEditable={false} className="columns-exit"><button onClick={() => { const fullEditor = editor as BlockNoteEditor<any, any, any>; const [paragraph] = fullEditor.insertBlocks([{ type: "paragraph" }], block, "after"); fullEditor.setTextCursorPosition(paragraph, "start"); fullEditor.focus(); }}><ArrowDown size={12} />Write below columns</button></div></div>,
+  renderFrame: function ColumnsFrame({ block, editor, slotRef }) {
+    const bridge = useContext(EditorBridgeContext);
+    return (
+      <div className="raspberry-columns-frame">
+        <div className="raspberry-columns" style={{ gridTemplateColumns: `repeat(${block.children.length}, minmax(0, 1fr))` }} ref={slotRef} />
+        {!bridge?.readOnly && (
+          <div contentEditable={false} className="columns-exit">
+            <button onClick={() => { const fullEditor = editor as BlockNoteEditor<any, any, any>; const [paragraph] = fullEditor.insertBlocks([{ type: "paragraph" }], block, "after"); fullEditor.setTextCursorPosition(paragraph, "start"); fullEditor.focus(); }}>
+              <ArrowDown size={12} />Write below columns
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  },
 });
 /**
  * The database block.
@@ -106,20 +137,25 @@ const createDatabaseBlock = createReactBlockSpec(
 const createPageLinkBlock = createReactBlockSpec({ type: "pageLink", propSchema: { pageId: { default: "" }, title: { default: "Untitled" }, relationship: { default: "link", values: ["child", "link"] as const } }, content: "none" }, {
   render: function PageReference({ block, editor }) {
     const bridge = useContext(EditorBridgeContext);
+    const isPublic = Boolean(bridge?.publicToken);
     const listed = bridge?.pages.find((page) => page.id === block.props.pageId);
     const [resolved, setResolved] = useState<PageSummary | null>(null), [unavailable, setUnavailable] = useState(false);
     useEffect(() => {
+      if (isPublic) return;
       if (listed) { setResolved(listed); setUnavailable(false); return; }
       let active = true;
       void request<{ page: Page }>(`/api/pages/${block.props.pageId}`).then(({ page }) => { if (active) { setResolved(page); setUnavailable(false); } }).catch(() => { if (active) { setResolved(null); setUnavailable(true); } });
       return () => { active = false; };
-    }, [block.props.pageId, listed]);
-    const title = listed?.title ?? resolved?.title ?? block.props.title;
-    useEffect(() => { if (!unavailable && title !== block.props.title && editor.isEditable) editor.updateBlock(block, { props: { title } }); }, [title, unavailable, block.props.title, block.id, editor]);
+    }, [block.props.pageId, listed, isPublic]);
+    const title = isPublic ? block.props.title : (listed?.title ?? resolved?.title ?? block.props.title);
+    useEffect(() => { if (!isPublic && !unavailable && title !== block.props.title && editor.isEditable) editor.updateBlock(block, { props: { title } }); }, [isPublic, title, unavailable, block.props.title, block.id, editor]);
     // 30 characters is the length that still reads as a title in a one-line
     // reference. Past that it is a fragment, and the ellipsis was landing far
     // earlier than the space available anyway.
     const label = title.length > PAGE_LINK_TITLE_LIMIT ? `${title.slice(0, PAGE_LINK_TITLE_LIMIT).trimEnd()}…` : title;
+    if (isPublic) {
+      return <div contentEditable={false} className="page-reference is-readonly"><span className="page-reference-static" title={title}><FileText size={19} /><span>{label}</span></span></div>;
+    }
     return <div contentEditable={false} className={`page-reference ${unavailable ? "unavailable" : ""}`}><a href={unavailable ? undefined : `#${block.props.pageId}`} aria-disabled={unavailable} title={title} onClick={(event) => { if (!event.metaKey && !event.ctrlKey) { event.preventDefault(); if (!unavailable) void bridge?.onOpenPage(block.props.pageId); } }}><FileText size={19} /><span>{label}</span>{unavailable ? <small>Unavailable or in trash</small> : block.props.relationship === "link" ? <Link2 size={14} /> : <ArrowUpRight size={15} />}</a></div>;
   },
 });

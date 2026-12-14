@@ -52,6 +52,7 @@
    --------------------------------------------------------------------------- */
 import type { SyncStamp } from "../lib/sync-stamp";
 import type { Sql } from "./database";
+import { listAccessibleForeignPages } from "./shares";
 
 /* The type is declared in `src/lib/sync-stamp.ts` because the browser also needs
    it, and a client component must not import a server module to get one. */
@@ -67,7 +68,7 @@ function count(value: unknown): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-export async function stamp(sql: Sql, workspaceId: string): Promise<SyncStamp> {
+export async function stamp(sql: Sql, workspaceId: string, userId?: string): Promise<SyncStamp> {
   const [pages] = await sql.query(
     "SELECT COUNT(*) AS total, SUM(CASE WHEN deleted_at IS NULL THEN 1 ELSE 0 END) AS live, COALESCE(SUM(revision),0) AS revisions FROM pages WHERE workspace_id=$1",
     [workspaceId],
@@ -77,9 +78,51 @@ export async function stamp(sql: Sql, workspaceId: string): Promise<SyncStamp> {
     [workspaceId],
   );
   const [writes] = await sql.query("SELECT COUNT(*) AS total FROM mutations WHERE workspace_id=$1", [workspaceId]);
+
+  let sharedPagesTotal = 0;
+  let sharedPagesLive = 0;
+  let sharedPagesRevisions = 0;
+  let sharedDbTotal = 0;
+  let sharedDbRevisions = 0;
+  let sharedWrites = 0;
+
+  if (userId) {
+    const { pages: sharedPages, databaseIds } = await listAccessibleForeignPages(sql, userId, workspaceId);
+    if (sharedPages.length) {
+      sharedPagesTotal = sharedPages.length;
+      sharedPagesLive = sharedPages.length;
+      for (const entry of sharedPages) {
+        sharedPagesRevisions += Number(entry.row.revision ?? 0) + (entry.role === "editor" ? 2 : 1);
+      }
+      if (databaseIds.length) {
+        const dbSlots = databaseIds.map((_, index) => `$${index + 1}`).join(",");
+        const [sharedDbs] = await sql.query(
+          `SELECT COUNT(*) AS total, COALESCE(SUM(revision),0) AS revisions FROM databases WHERE id IN (${dbSlots})`,
+          databaseIds,
+        );
+        sharedDbTotal = count(sharedDbs?.total);
+        sharedDbRevisions = count(sharedDbs?.revisions);
+      }
+      const foreignWorkspaces = [...new Set(sharedPages.map((entry) => String(entry.row.workspace_id)))];
+      const wsSlots = foreignWorkspaces.map((_, index) => `$${index + 1}`).join(",");
+      const [foreignWrites] = await sql.query(
+        `SELECT COUNT(*) AS total FROM mutations WHERE workspace_id IN (${wsSlots})`,
+        foreignWorkspaces,
+      );
+      sharedWrites = count(foreignWrites?.total);
+    }
+  }
+
   return {
-    pages: { total: count(pages?.total), live: count(pages?.live), revisions: count(pages?.revisions) },
-    databases: { total: count(databases?.total), revisions: count(databases?.revisions) },
-    writes: count(writes?.total),
+    pages: {
+      total: count(pages?.total) + sharedPagesTotal,
+      live: count(pages?.live) + sharedPagesLive,
+      revisions: count(pages?.revisions) + sharedPagesRevisions,
+    },
+    databases: {
+      total: count(databases?.total) + sharedDbTotal,
+      revisions: count(databases?.revisions) + sharedDbRevisions,
+    },
+    writes: count(writes?.total) + sharedWrites,
   };
 }

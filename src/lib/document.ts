@@ -116,7 +116,11 @@ export const movePageSchema = z.object({
 export type MovePageInput = z.infer<typeof movePageSchema>;
 export type CreatePageInput = z.infer<typeof createPageSchema>;
 export type PatchPageInput = z.infer<typeof patchPageSchema>;
-export type PageSummary = { id: string; parentId: string | null; title: string; icon: PageIcon; favorite: boolean; revision: number; createdAt: string; updatedAt: string; deletedAt: string | null; wordCount: number; position: number };
+export type PageSummary = {
+  id: string; parentId: string | null; title: string; icon: PageIcon; favorite: boolean;
+  revision: number; createdAt: string; updatedAt: string; deletedAt: string | null; wordCount: number; position: number;
+  shared?: boolean; access?: "owner" | "editor" | "viewer"; ownerName?: string; isShared?: boolean;
+};
 export type Page = PageSummary & { content: DocumentBlock[]; schemaVersion: 1 };
 export type Revision = { revision: number; createdAt: string; clientId: string; title: string };
 

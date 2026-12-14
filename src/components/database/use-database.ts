@@ -24,12 +24,14 @@ export type DatabaseLoad =
   | { status: "missing" }
   | { status: "error"; message: string };
 
-export function useDatabase(id: string, initial?: DatabasePayload) {
+export function useDatabase(id: string, initial?: DatabasePayload, options?: { static?: boolean }) {
+  const isStatic = Boolean(options?.static);
   const [load, setLoad] = useState<DatabaseLoad>(initial ? { status: "ready", database: initial } : { status: "loading" });
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
 
   const reload = useCallback(async () => {
+    if (isStatic) return;
     if (!id) { setLoad({ status: "missing" }); return; }
     try {
       const { database } = await request<{ database: DatabasePayload }>(`/api/databases/${encodeURIComponent(id)}`);
@@ -39,15 +41,15 @@ export function useDatabase(id: string, initial?: DatabasePayload) {
       if (error instanceof RequestError && error.status === 404) { setLoad({ status: "missing" }); return; }
       setLoad({ status: "error", message: error instanceof Error ? error.message : "Unable to load this database." });
     }
-  }, [id]);
+  }, [id, isStatic]);
 
-  useEffect(() => { void reload(); }, [reload]);
+  useEffect(() => { if (!isStatic) void reload(); }, [reload, isStatic]);
 
   /* B40h — the rows can also change liveness without this hook seeing a write: Trash
      restores a page (or the sidebar deletes one) through `/api/pages`, and the snapshot
      this hook is holding was fetched before that happened. Without this, restoring an
      entry left the table showing the gap until the document was reloaded. */
-  useEffect(() => onLivePagesChanged(() => { void reload(); }), [reload]);
+  useEffect(() => (isStatic ? undefined : onLivePagesChanged(() => { void reload(); })), [reload, isStatic]);
 
   /* B56 — same signal, different cause: another device wrote to this table. The
      snapshot is one fetch old and the block would otherwise show the values from
@@ -59,10 +61,10 @@ export function useDatabase(id: string, initial?: DatabasePayload) {
      replaced by a snapshot taken before it. The write's own response is the newer of
      the two, so the reload is dropped rather than raced. */
   const pending = useRef(0);
-  useEffect(() => onDatabasesChanged(() => {
+  useEffect(() => (isStatic ? undefined : onDatabasesChanged(() => {
     if (pending.current > 0) return;
     void reload();
-  }), [reload]);
+  })), [reload, isStatic]);
 
   /* Applied optimistically by the block's own writes, so a rename or a cell edit
      lands in the same frame as the keystroke and is corrected by the next `reload`

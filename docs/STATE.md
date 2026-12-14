@@ -17,11 +17,11 @@ keeps it from rotting the way its predecessors did.
 
 <!-- SNAPSHOT:BEGIN — checked by tests/docs-freshness.test.ts -->
 
-- **Tests:** 694 passing, 0 failing, across 57 test files.
+- **Tests:** 699 passing, 0 failing, across 58 test files.
 - **Typecheck:** `tsc --noEmit` clean.
-- **Committed through:** `9ca19c0` — feat(sync): another device's edit arrives in about a second (B56).
-- **Schema:** migrations 1–8.
-- **Working tree:** clean.
+- **Committed through:** `9f38f90` — docs(sync): the probe runs at three widths, and the measured counts.
+- **Schema:** migrations 1–9.
+- **Working tree:** dirty (uncommitted work in progress).
 <!-- SNAPSHOT:END -->
 
 Run it yourself, it takes four seconds:
@@ -1416,6 +1416,13 @@ statuses and is cleared only by an adoption or a successful save.
   window rather than instantly.
 
 
+
+## Page sharing: existing users and read-only public links (B57)
+
+Pages can now be shared in two modes without changing the single-owner workspace model:
+
+- **Share with existing users (`page_shares`, migration 9).** Owners can grant active accounts `viewer` or `editor` access via `ShareDialog` (`POST /api/pages/[id]/shares`, `DELETE /api/pages/[id]/shares/[userId]`). Shared pages and their live subtrees appear under **Shared with me** in the collaborator's sidebar, with `resolvePageAccess` (`src/server/shares.ts`) enforcing access across pages, child pages, version history, embedded databases, and referenced files. Editors write into the owner's workspace so live sync propagates edits; viewers get read-only UI and `403` on writes.
+- **Share with anyone via read-only link (`public_shares`, migration 9).** `PATCH /api/pages/[id]/shares/public` mints a 24-byte `base64url` token serving `/share/<token>` (`src/components/public-page.tsx`) and `GET /api/public/pages/<token>` without login (`isPublicSharePath` in `src/proxy.ts`). Embedded databases are preloaded read-only, media/file URLs are scoped to `/api/public/pages/<token>/files/<fileId>` (refusing unreferenced workspace files), and disabling, resetting, or trashing revokes access immediately.
 
 ## What is next — in this order
 

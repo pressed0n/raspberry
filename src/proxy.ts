@@ -27,6 +27,14 @@ const HEALTH_PATH = "/api/health";
 export const PUBLIC_PAGES = new Set(["/login", "/login/code"]);
 export const PUBLIC_APIS = new Set(["/api/auth/start", "/api/auth/google/start", "/api/auth/google/callback", "/api/auth/verify-code", "/api/auth/resend", "/api/auth/logout"]);
 
+const PUBLIC_SHARE_PAGE_RE = /^\/share\/[A-Za-z0-9_-]{16,64}$/;
+const PUBLIC_SHARE_API_RE = /^\/api\/public\/pages\/[A-Za-z0-9_-]{16,64}(\/files\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$/i;
+
+export function isPublicSharePath(pathname: string, method: string): boolean {
+  if (method !== "GET" && method !== "HEAD") return false;
+  return PUBLIC_SHARE_PAGE_RE.test(pathname) || PUBLIC_SHARE_API_RE.test(pathname);
+}
+
 const noStore = (response: NextResponse): NextResponse => {
   response.headers.set("Cache-Control", "no-store");
   return response;
@@ -45,7 +53,9 @@ export function proxy(request: NextRequest) {
   }
 
   if (accessMode() === "local") return noStore(NextResponse.next());
-  if (PUBLIC_PAGES.has(pathname) || PUBLIC_APIS.has(pathname)) return noStore(NextResponse.next());
+  if (PUBLIC_PAGES.has(pathname) || PUBLIC_APIS.has(pathname) || isPublicSharePath(pathname, request.method)) {
+    return noStore(NextResponse.next());
+  }
 
   if (readCookie(request.headers.get("cookie"), SESSION_COOKIE)) return noStore(NextResponse.next());
 

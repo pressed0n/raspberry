@@ -46,10 +46,10 @@ not on PATH here, so the invocations above are the ones that work.
 
 | Path | What it is | Read it when |
 |---|---|---|
-| `src/` | The app. Next.js App Router + React 19. 183 files. | Always. |
-| `tests/` | 57 test files + `schema.ts` helper. `tsx --test`. | Before and after any change. |
+| `src/` | The app. Next.js App Router + React 19. 195 files. | Always. |
+| `tests/` | 58 test files + `schema.ts` helper. `tsx --test`. | Before and after any change. |
 | `docs/` | `STATE.md` (truth), `MAP.md` (this), `DECISIONS.md` (why), `TESTING.md` (how to prove), `ARCHIVE/` (history). | First, in that order. |
-| `scripts/` | 67 real tools, documented in §7. | To run or verify something. |
+| `scripts/` | 69 real tools, documented in §7. | To run or verify something. |
 | `scripts/scratch/` | Gitignored one-off probes, incl. the `cdp-*.mjs` browser probes. Evidence, not tooling — no counts here, because the number changes every session. Import `scripts/browser-session.mjs` for new ones. | Only to read a past measurement. |
 | `data/` | Gitignored. `raspberry.sqlite` is **the owner's live database**, plus `uploads/<sha>` blobs, `logs/`, `archive/`, and **`backups/`** — restore points, written by `pnpm backup`. | Never casually. §8. |
 | `artifacts/` | Gitignored test evidence: screenshots and probe logs. **Never a database** — this folder is documented as disposable, so owner data in it is one `rd /s /q` from gone. Was 14.6 GB of leaked Chrome profiles — see §9. | Rarely. |
@@ -97,6 +97,11 @@ common contract) → UI in `src/components/database/`.
 | `/pages/[id]/move` | POST |
 | `/pages/[id]/purge` | DELETE |
 | `/pages/[id]/restore` | POST |
+| `/pages/[id]/shares` | GET, POST |
+| `/pages/[id]/shares/[userId]` | DELETE |
+| `/pages/[id]/shares/public` | PATCH |
+| `/public/pages/[token]` | GET |
+| `/public/pages/[token]/files/[fileId]` | GET |
 | `/trash` | DELETE |
 | `/databases` | POST |
 | `/databases/[id]` | GET, PATCH |
@@ -131,6 +136,7 @@ client-side.
 | `accounts`, `sessions`, `login_challenges`, `auth_events` | `migrations.ts`, migration 3 |
 | `files` | migration 5 |
 | `databases`, `database_properties`, `database_views`, `database_cells` | migrations 6–7 |
+| `page_shares`, `public_shares` | migration 9 |
 
 The baseline is in `database.ts`, not in `migrations.ts`, so "grep migrations for the table"
 misses every table the page editor actually uses. A new table is a new numbered migration;
@@ -265,6 +271,8 @@ another's width — check specificity and which sheet loads last before blaming 
 | `src/components/move-picker.tsx` | Move-to destination chooser |
 | `src/components/page-glyph.tsx` | Page icon glyph |
 | `src/components/sign-in.tsx` | Hosted-mode sign-in UI |
+| `src/components/share-dialog.tsx` | Share dialog (existing users + public read-only link) |
+| `src/components/public-page.tsx` | Unauthenticated read-only page view (`/share/[token]`) |
 
 The shared controls — `frame-anchor.tsx`, `grip-glyphs.tsx`, `group-controls.tsx`, `drag-layer.tsx`,
 `modal.tsx` — also live here but are documented in §4, where the traps are.
@@ -356,10 +364,13 @@ disagreeing about where the same place is.
 |---|---|
 | `service.ts` | All page/document business logic |
 | `database.ts` | SQLite access, queries |
-| `migrations.ts` | 7 append-only migrations |
+| `migrations.ts` | 9 append-only migrations |
 | `runtime.ts` | Memoised service instance (§3) |
 | `http.ts` | Request/response helpers, error shape |
 | `access.ts`, `local-access.ts` | Who may do what; loopback single-user gate |
+| `actor.ts` | `Actor`, `AppError`, workspace `access()` |
+| `shares.ts` | User-to-user page sharing (`page_shares`), public links (`public_shares`), cross-workspace file & page access |
+| `database-read.ts` | Shared database payload reader (`readDatabasePayload`) for `databases.ts` and `shares.ts` |
 | `databases.ts` | Database/property/row service |
 | `places.ts` | **The app's first outbound request.** Photon (or `RASPBERRY_PLACES_URL`), a ten-minute `globalThis` cache, `PlaceServiceError`, and `off`. Server-side on purpose: the browser would send the owner's IP, every half-typed address and a user-agent we do not control to a third party |
 | `tiles.ts` | **The second, and it is an image fetch.** One 256px square from `RASPBERRY_TILES_URL` (OpenStreetMap by default, `off` to switch the map off), a byte-budgeted `globalThis` cache with a stale copy served instead of a hole, a content-type check because a 200 carrying an HTML throttle page is not a tile, and **no retry** — a view is four squares and a missing one is a square, not a lost answer |
@@ -379,7 +390,7 @@ disagreeing about where the same place is.
 | Group | Files | Copy this one |
 |---|---|---|
 | Pages and documents | `pages`, `blocks`, `move`, `purge`, `positions`, `page-changes`, `drafts`, `draft-stale`, `crumbs`, `tabs` | `tests/pages.test.ts` |
-| Service + SQLite integration | `service`, `databases`, `database-columns`, `database-properties`, `database-writes`, `migrations`, `files`, `storage`, `access`, `sync-digest` | `tests/database-writes.test.ts` |
+| Service + SQLite integration | `service`, `databases`, `database-columns`, `database-properties`, `database-writes`, `migrations`, `files`, `storage`, `access`, `sync-digest`, `shares` | `tests/database-writes.test.ts` |
 | Auth | `auth-login`, `session-store` | `tests/auth-login.test.ts` |
 | Pure helpers | `sidebar-drag`, `sidebar-menu`, `menu-place`, `peek-place`, `palette`, `settings-nav`, `clipboard-image`, `client`, `geo-mercator`, `sync-stamp`, `live-sync` | `tests/sidebar-drag.test.ts` |
 | Browser/UI primitives | `frame-anchor`, `media-blocks`, `database-checkbox` | `tests/frame-anchor.test.ts` |
@@ -463,6 +474,8 @@ and use `scripts/browser-session.mjs` so the browser profile cleans itself up.
 | `scripts/run-tags-probe.ps1` | Starts a disposable copy of the app on :3100 from `artifacts/qa-run/`, runs `verify-db-tags.mjs` at 1400×900 and 390×844 **with a fresh seed per resolution** (sharing one seed made the second pass read the first pass's tags), stops it and deletes the copy |
 | `scripts/verify-live-sync.mjs` | Proves live sync with **two browsers** on one disposable instance: client A retitles the page, client B shows it without reloading, and `performance.timeOrigin` on B is **unchanged** — "the title changed" is also true after a manual reload, and the manual reload is the bug. It then types continuously into B while A writes and asserts B's own text survives and that B says its copy is behind (`is-stale`). Every other probe drives one browser; this feature is a relationship between two, so one page cannot fail it |
 | `scripts/run-sync-probe.ps1` | Starts a disposable copy on **:3112** (3103–3111 are taken by the database probes, and two runners sharing a port is a probe talking to another feature's server), runs the live-sync probe at 1400×900, 900×800 and 390×844, stops it and deletes the copy. **`-Before` deletes `/api/sync` from the copy** and fails the run if the probe passes there. Measured: it fails **both** propagation checks at every width and prints the old symptom verbatim — `second client still shows "Sync probe …"`. The endpoint is deleted rather than a client call, because the surgery has to leave the copy *compiling* |
+| `scripts/verify-share.mjs` | Proves page sharing on a **disposable** instance: shares with a seeded second user, toggles the role, removes the share, enables the public link, verifies the unauthenticated `/share/<token>` view renders the title, text, uploaded image and read-only embedded database with zero editable controls, and verifies disabling the link revokes access |
+| `scripts/run-share-probe.ps1` | Starts a disposable copy on **:3113**, runs `verify-share.mjs` at 1400×900 and 390×844, stops it and deletes the copy |
 | `scripts/verify-session.ps1` | Session/auth verification |
 | `scripts/install-service.ps1` | Installs `deploy/raspberry.service` |
 | `scripts/uninstall-service.ps1` | Removes it |

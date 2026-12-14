@@ -5,6 +5,7 @@ import { DatabaseService } from "./databases";
 import { FileStore } from "./files";
 import { migrate } from "./migrations";
 import { AppError, RaspberryService } from "./service";
+import { ShareService } from "./shares";
 
 /* A promise parked on `globalThis`, tagged with the class that produced it.
    ---------------------------------------------------------------
@@ -36,6 +37,7 @@ const state = globalThis as typeof globalThis & {
   raspberryDatabase?: Promise<Database>;
   raspberryService?: ServiceMemo<RaspberryService>;
   raspberryDatabases?: ServiceMemo<DatabaseService>;
+  raspberryShares?: ServiceMemo<ShareService>;
 };
 
 /**
@@ -117,6 +119,17 @@ export async function getDatabases(): Promise<DatabaseService> {
       .catch((error: unknown) => { state.raspberryDatabases = undefined; throw error; }),
   );
   state.raspberryDatabases = next;
+  return next;
+}
+
+export async function getShares(): Promise<ShareService> {
+  if (!servesData()) throw new AppError(503, "not_configured", "This deployment is not configured to serve data.");
+  const next = reused(state.raspberryShares, ShareService, () =>
+    getDatabase()
+      .then((database) => new ShareService(database, new FileStore(database)))
+      .catch((error: unknown) => { state.raspberryShares = undefined; throw error; }),
+  );
+  state.raspberryShares = next;
   return next;
 }
 

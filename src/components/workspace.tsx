@@ -1,10 +1,10 @@
 ﻿"use client";
 import dynamic from "next/dynamic";
-import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   ArrowDownToLine, BookOpen, ChevronDown, ChevronRight, Clock3, Copy,
-  HelpCircle, LoaderCircle, LogOut, Menu, Moon, MoreHorizontal,
-  Plus, Search, Settings2, Star, Sun, Trash2, Undo2, X,
+  Eye, HelpCircle, LoaderCircle, LogOut, Menu, Moon, MoreHorizontal,
+  Plus, Search, Settings2, Share2, Star, Sun, Trash2, Undo2, X,
 } from "lucide-react";
 import { download, request } from "@/lib/api-client";
 import { toMarkdown, wordCount, type Page, type PageIcon, type PageSummary, type Revision } from "@/lib/document";
@@ -32,6 +32,7 @@ import { atPointer, atRect, type MenuAnchor } from "@/lib/menu-place";
 import { livePagesChanged } from "@/lib/page-changes";
 import { databasesChanged } from "@/lib/database-changes";
 import { useLiveSync } from "./use-live-sync";
+import ShareDialog from "./share-dialog";
 
 /**
  * Signs out and clears this device's drafts.
@@ -99,6 +100,8 @@ function dropLine(rows: readonly DragRow[], rects: Record<string, { left: number
 
 export default function Workspace() {
   const [pages, setPages] = useState<PageSummary[]>([]);
+  const [shared, setShared] = useState<PageSummary[]>([]);
+  const allPages = useMemo(() => [...pages, ...shared], [pages, shared]);
   /* Page content is fetched lazily: only the active tab needs it, so a tab costs
      one request the first time it is shown, not at load. */
   const [loaded, setLoaded] = useState<Record<string, Page>>({});
@@ -140,7 +143,12 @@ export default function Workspace() {
   const active = tabs.active;
   const page = active ? loaded[active] ?? null : null;
   const closeDialog = useCallback(() => { setDialog(null); setQuery(""); setCursor(0); }, []);
-  const refresh = useCallback(async () => { const result = await request<{ pages: PageSummary[] }>("/api/pages"); setPages(result.pages); return result.pages; }, []);
+  const refresh = useCallback(async () => {
+    const result = await request<{ pages: PageSummary[]; shared?: PageSummary[] }>("/api/pages");
+    setPages(result.pages);
+    setShared(result.shared ?? []);
+    return [...result.pages, ...(result.shared ?? [])];
+  }, []);
 
   /** Saves a tab now. A page that was never opened has nothing to save. */
   const saveTab = useCallback(async (id: string | null) => {
@@ -178,7 +186,7 @@ export default function Workspace() {
     for (const entry of watched) {
       const record = getRecord(entry.id);
       if (!record || entry.deletedAt) continue;
-      if (entry.revision <= record.sync.persisted.revision) continue;
+      if (entry.revision <= record.sync.persisted.revision && entry.access === record.sync.persisted.access) continue;
       if (recordIsDirty(entry.id)) { markStale(entry.id, "This page was changed on another device. Your unsaved edits are kept."); continue; }
       adoptRemote(entry.id, await loadPage(entry.id));
     }
@@ -393,14 +401,14 @@ export default function Workspace() {
   // Tabs whose page has gone (deleted, trashed as a subtree elsewhere) are dropped.
   // Guarded on a non-empty list so a failed refresh cannot close everything.
   useEffect(() => {
-    if (!ready || pages.length === 0) return;
-    const live = new Set(pages.map((entry) => entry.id));
+    if (!ready || allPages.length === 0) return;
+    const live = new Set(allPages.map((entry) => entry.id));
     setTabs((current) => pruneTabs(current, live));
     setLoaded((current) => {
       const kept = Object.entries(current).filter(([id]) => live.has(id));
       return kept.length === Object.keys(current).length ? current : Object.fromEntries(kept);
     });
-  }, [pages, ready]);
+  }, [allPages, ready]);
 
   // One subscription per open tab, feeding the dot on a tab with unsaved work.
   // The set is only replaced when its contents actually change, so typing does
@@ -523,8 +531,8 @@ export default function Workspace() {
     if (dialog !== "search") return;
     const controller = new AbortController(); setSearchBusy(true);
     const timeout = setTimeout(() => {
-      request<{ pages: PageSummary[] }>(`/api/pages?q=${encodeURIComponent(query)}`, { signal: controller.signal })
-        .then((result) => setSearchResults(result.pages))
+      request<{ pages: PageSummary[]; shared?: PageSummary[] }>(`/api/pages?q=${encodeURIComponent(query)}`, { signal: controller.signal })
+        .then((result) => setSearchResults([...(result.pages ?? []), ...(result.shared ?? [])]))
         .catch((cause) => { if (cause.name !== "AbortError") setError(cause.message); })
         .finally(() => { if (!controller.signal.aborted) setSearchBusy(false); });
     }, 150);
@@ -567,7 +575,12 @@ export default function Workspace() {
   };
   const onSaved = useCallback((saved: Page) => {
     setPages((current) => current.map((item) => item.id === saved.id ? saved : item));
+    setShared((current) => current.map((item) => item.id === saved.id ? saved : item));
     setLoaded((current) => current[saved.id] ? { ...current, [saved.id]: saved } : current);
+  }, []);
+  const onShareChanged = useCallback((id: string, isShared: boolean) => {
+    setPages((current) => current.map((item) => item.id === id ? { ...item, isShared } : item));
+    setLoaded((current) => current[id] ? { ...current, [id]: { ...current[id], isShared } } : current);
   }, []);
   /* Renaming a page has to move the tab label, the sidebar row and the last
      breadcrumb now, not when the 700ms save debounce clears. The save still
@@ -576,6 +589,9 @@ export default function Workspace() {
      The tab's dirty dot is what says the value is not yet on disk. */
   const onTitleDraft = useCallback((id: string, title: string) => {
     setPages((current) => current.some((item) => item.id === id && item.title !== title)
+      ? current.map((item) => item.id === id ? { ...item, title } : item)
+      : current);
+    setShared((current) => current.some((item) => item.id === id && item.title !== title)
       ? current.map((item) => item.id === id ? { ...item, title } : item)
       : current);
   }, []);
@@ -774,10 +790,45 @@ export default function Workspace() {
       {kids.length && open ? tree(item.id, depth + 1) : null}
     </div>;
   });
+  const sharedIds = new Set(shared.map((item) => item.id));
+  const sharedChildren = (id: string) => shared.filter((item) => item.parentId === id);
+  const sharedTree = (parent: string | null, depth = 0): ReactNode => {
+    const rows = parent === null
+      ? shared.filter((item) => !item.parentId || !sharedIds.has(item.parentId))
+      : sharedChildren(parent);
+    return rows.map((item) => {
+      const kids = sharedChildren(item.id), open = !collapsed.has(item.id);
+      return <div key={item.id}>
+        <div
+          className={`tree-row ${page?.id === item.id ? "is-active" : ""}`}
+          style={{ paddingInlineStart: 6 + depth * 11 }}
+          data-row-id={item.id}
+        >
+          {kids.length ? <button
+            className="tree-twist" aria-label={open ? `Collapse ${item.title}` : `Expand ${item.title}`} aria-expanded={open}
+            onClick={() => setCollapsed((current) => { const next = new Set(current); if (next.has(item.id)) next.delete(item.id); else next.add(item.id); return next; })}
+          >{open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}</button> : <span className="tree-gap" />}
+          <button
+            className="tree-link"
+            onClick={(event) => void openPage(item.id, event.ctrlKey || event.metaKey ? "append" : "replace")}
+            onAuxClick={(event) => { if (event.button === 1) { event.preventDefault(); void openPage(item.id, "append"); } }}
+            disabled={busy}
+            title={item.ownerName ? `Shared by ${item.ownerName}` : undefined}
+          >
+            <PageGlyph icon={item.icon} /><span>{item.title}</span>
+          </button>
+          {item.access === "viewer"
+            ? <span className="tree-readonly-mark" title="View only" aria-label="View only"><Eye size={12} /></span>
+            : <button className="tree-add" title="Add a subpage" aria-label={`Add subpage to ${item.title}`} onClick={() => void create(item.id)} disabled={actionBusy}><Plus size={13} /></button>}
+        </div>
+        {kids.length && open ? sharedTree(item.id, depth + 1) : null}
+      </div>;
+    });
+  };
   /* Trash panel derivations. Sorted newest deletion first — a trash is searched by
      "what did I just get rid of", not alphabetically. Filtering is local: the list
      is already in memory, so it is instant and needs no request per keystroke. */
-  const titleOf = (id: string) => pages.find((item) => item.id === id)?.title ?? trash.find((item) => item.id === id)?.title ?? "";
+  const titleOf = (id: string) => allPages.find((item) => item.id === id)?.title ?? trash.find((item) => item.id === id)?.title ?? "";
   const trashNeedle = trashQuery.trim().toLowerCase();
   const visibleTrash = trash
     .filter((item) => !trashNeedle || item.title.toLowerCase().includes(trashNeedle) || titleOf(item.parentId ?? "").toLowerCase().includes(trashNeedle))
@@ -787,7 +838,7 @@ export default function Workspace() {
   // One strip, rendered by whichever shell is showing, so tabs stay reachable
   // while a page is still loading or nothing is open.
   const strip = <TabStrip
-    ids={tabs.ids} active={active} pages={pages} dirty={dirty}
+    ids={tabs.ids} active={active} pages={allPages} dirty={dirty}
     onActivate={(id) => void activate(id)}
     onClose={(id) => void closeOne(id)}
     onDiscard={(id) => void closeOne(id, { discard: true })}
@@ -844,6 +895,13 @@ export default function Workspace() {
         </div>
       </div>
 
+      {shared.length > 0 && <div className="side-section">
+        <div className="section-head">Shared with me</div>
+        <div className="tree">
+          {sharedTree(null)}
+        </div>
+      </div>}
+
       <div className="side-foot">
         {/* Settings (B31) is a dialog now, not a route: clicking it must not
             throw the page you are reading out of the viewport. `/settings`
@@ -866,9 +924,10 @@ export default function Workspace() {
     <main className="main">
       {page
         ? <PageEditor
-          key={active} page={page} pages={pages} theme={theme} strip={strip}
+          key={active} page={page} pages={allPages} theme={theme} strip={strip}
           onSaved={onSaved}
           onTitleDraft={onTitleDraft}
+          onShareChanged={onShareChanged}
           onMenu={() => setSidebar(true)}
           onCreated={async (created) => {
             await refresh();
@@ -889,7 +948,7 @@ export default function Workspace() {
 
     {dialog === "open" && <Modal title="Open page" onClose={closeDialog}>
       <PagePicker
-        pages={pages}
+        pages={allPages}
         openIds={tabs.ids}
         activeId={active}
         /* Append, never replace: asking for a tab and losing the tab you were
@@ -918,7 +977,7 @@ export default function Workspace() {
           key={item.id} className={`panel-item ${index === cursor ? "is-cursor" : ""}`}
           onMouseEnter={() => setCursor(index)} onClick={() => void openPage(item.id)}
         >
-          <PageGlyph icon={item.icon} /><span className="panel-item-title">{item.title}</span>
+          <PageGlyph icon={item.icon} /><span className="panel-item-title">{item.title}</span>{item.shared && <span className="pill">Shared</span>}
         </button>) : <div className="panel-empty">{query ? "No pages match." : "No pages yet."}</div>}
       </div>
       <div className="panel-foot"><span><b>↑↓</b> move</span><span><b>↵</b> open</span><span><b>esc</b> close</span></div>
@@ -1103,14 +1162,16 @@ function EmptyShell({ strip, onMenu, busy, onCreate, disabled }: { strip: ReactN
   </>;
 }
 
-function PageEditor({ page, pages, theme, strip, onSaved, onTitleDraft, onMenu, onCreated, onOpenPage, onPagesChanged, onRemoved, onError }: {
+function PageEditor({ page, pages, theme, strip, onSaved, onTitleDraft, onShareChanged, onMenu, onCreated, onOpenPage, onPagesChanged, onRemoved, onError }: {
   page: Page; pages: PageSummary[]; theme: Theme; strip: ReactNode; onSaved: (page: Page) => void;
-  onTitleDraft: (id: string, title: string) => void;
+  onTitleDraft: (id: string, title: string) => void; onShareChanged: (id: string, isShared: boolean) => void;
   onMenu: () => void; onCreated: (page: Page) => Promise<void>; onOpenPage: (id: string, mode?: "replace" | "append") => Promise<void>; onPagesChanged: () => Promise<unknown>;
   onRemoved: (id: string) => Promise<void>; onError: (message: string) => void;
 }) {
   const { draft, status, message, update, flush, persisted, contentVersion, replaceDraft, clearRecovery, rememberScroll, scrollTop } = usePageDraft(page, onSaved);
-  const [menu, setMenu] = useState(false), [iconMenu, setIconMenu] = useState(false), [historyOpen, setHistoryOpen] = useState(false), [revisions, setRevisions] = useState<Revision[]>([]), [actionBusy, setActionBusy] = useState(false);
+  const readOnly = page.access === "viewer";
+  const isOwner = !page.shared;
+  const [menu, setMenu] = useState(false), [iconMenu, setIconMenu] = useState(false), [shareOpen, setShareOpen] = useState(false), [historyOpen, setHistoryOpen] = useState(false), [revisions, setRevisions] = useState<Revision[]>([]), [actionBusy, setActionBusy] = useState(false);
   const [scrolled, setScrolled] = useState(false);
   const closeHistory = useCallback(() => setHistoryOpen(false), []);
   const titleRef = useRef<HTMLTextAreaElement>(null), menuRef = useRef<HTMLDivElement>(null), iconRef = useRef<HTMLDivElement>(null), scrollRef = useRef<HTMLDivElement>(null);
@@ -1176,54 +1237,77 @@ function PageEditor({ page, pages, theme, strip, onSaved, onTitleDraft, onMenu, 
       scrolled={scrolled}
       trail={<Crumbs pageId={page.id} pages={pages} onOpen={onOpenPage} />}
     >
-      <span className={`save-state is-${status}`} aria-live="polite" title={message || undefined}>
-        <span className="save-dot" />{saveLabel}
-      </span>
-      <button
+      {readOnly
+        ? <span className="pill badge-readonly"><Eye size={12} />View only</span>
+        : <span className={`save-state is-${status}`} aria-live="polite" title={message || undefined}>
+          <span className="save-dot" />{saveLabel}
+        </span>}
+      {isOwner && <button
+        className={`btn-ghost topbar-share${page.isShared ? " is-shared" : ""}`}
+        aria-label="Share this page"
+        onClick={() => setShareOpen(true)}
+      ><Share2 size={14} /><span>Share</span>{page.isShared && <span className="share-active-dot" aria-hidden />}</button>}
+      {isOwner && <button
         className={`icon-btn ${draft.favorite ? "is-on" : ""}`}
         aria-label={draft.favorite ? "Remove from favourites" : "Add to favourites"}
         title={draft.favorite ? "Remove from favourites" : "Add to favourites"}
         aria-pressed={draft.favorite}
         onClick={() => update({ favorite: !draft.favorite })}
-      ><Star size={15} fill={draft.favorite ? "currentColor" : "none"} /></button>
+      ><Star size={15} fill={draft.favorite ? "currentColor" : "none"} /></button>}
       <div className="anchor" ref={menuRef}>
         <button className="icon-btn" aria-label="Page actions" aria-expanded={menu} aria-haspopup="menu" onClick={() => setMenu(!menu)}><MoreHorizontal size={17} /></button>
         {menu && <div className="dropdown" role="menu">
           <div className="menu-label">This page</div>
           <button className="menu-item" onClick={exportPage}><ArrowDownToLine size={15} />Export Markdown</button>
-          <button className="menu-item" onClick={() => void duplicate()} disabled={actionBusy}><Copy size={15} />Duplicate</button>
+          {!readOnly && <button className="menu-item" onClick={() => void duplicate()} disabled={actionBusy}><Copy size={15} />Duplicate</button>}
           <button className="menu-item" onClick={() => void history()}><Clock3 size={15} />Version history</button>
-          <div className="menu-rule" />
-          <button className="menu-item is-danger" onClick={() => void remove()} disabled={actionBusy}><Trash2 size={15} />Move to trash</button>
+          {isOwner && <>
+            <div className="menu-rule" />
+            <button className="menu-item is-danger" onClick={() => void remove()} disabled={actionBusy}><Trash2 size={15} />Move to trash</button>
+          </>}
         </div>}
       </div>
     </TopBar>
 
     <div className="scroll" ref={scrollRef}>
       <article className="doc">
-        <div className="anchor" ref={iconRef} style={{ width: "fit-content" }}>
-          <button className="doc-icon" title="Change page icon" aria-label="Change page icon" onClick={() => setIconMenu(!iconMenu)}>
+        {readOnly ? (
+          <div className="doc-icon is-readonly" aria-hidden>
             <PageGlyph icon={draft.icon} size={18} />
-          </button>
-          {iconMenu && <div className="dropdown" role="menu">
-            {PAGE_ICONS.map((icon) => <button
-              key={icon} className={`menu-item ${draft.icon === icon ? "is-active" : ""}`}
-              aria-label={`Use ${icon} icon`} onClick={() => { update({ icon }); setIconMenu(false); }}
-            ><PageGlyph icon={icon} size={16} />{icon}</button>)}
-          </div>}
-        </div>
+          </div>
+        ) : (
+          <div className="anchor" ref={iconRef} style={{ width: "fit-content" }}>
+            <button className="doc-icon" title="Change page icon" aria-label="Change page icon" onClick={() => setIconMenu(!iconMenu)}>
+              <PageGlyph icon={draft.icon} size={18} />
+            </button>
+            {iconMenu && <div className="dropdown" role="menu">
+              {PAGE_ICONS.map((icon) => <button
+                key={icon} className={`menu-item ${draft.icon === icon ? "is-active" : ""}`}
+                aria-label={`Use ${icon} icon`} onClick={() => { update({ icon }); setIconMenu(false); }}
+              ><PageGlyph icon={icon} size={16} />{icon}</button>)}
+            </div>}
+          </div>
+        )}
 
-        <textarea
-          ref={titleRef} className="doc-title" rows={1} aria-label="Page title" placeholder="Untitled"
-          maxLength={200} value={draft.title}
-          onChange={(event) => update({ title: event.target.value.replace(/\n/g, " ") })}
-          onInput={(event) => onTitleDraft(page.id, event.currentTarget.value.replace(/\n/g, " "))}
-          onKeyDown={(event) => {
-            if (event.key === "Enter") { event.preventDefault(); document.querySelector<HTMLElement>(".bn-editor[contenteditable=true]")?.focus(); }
-          }}
-        />
+        {readOnly ? (
+          <h1 className="doc-title">{draft.title || "Untitled"}</h1>
+        ) : (
+          <textarea
+            ref={titleRef} className="doc-title" rows={1} aria-label="Page title" placeholder="Untitled"
+            maxLength={200} value={draft.title}
+            onChange={(event) => update({ title: event.target.value.replace(/\n/g, " ") })}
+            onInput={(event) => onTitleDraft(page.id, event.currentTarget.value.replace(/\n/g, " "))}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") { event.preventDefault(); document.querySelector<HTMLElement>(".bn-editor[contenteditable=true]")?.focus(); }
+            }}
+          />
+        )}
 
         <div className="doc-meta">
+          {page.shared && <>
+            <span>{page.ownerName ? `Shared by ${page.ownerName}` : "Shared with you"}</span>
+            <span className="dot" />
+          </>}
           <span>{words === 1 ? "1 word" : `${words} words`}</span>
           <span className="dot" />
           <span>Edited {new Date(page.updatedAt).toLocaleDateString(undefined, { month: "short", day: "numeric" })}</span>
@@ -1242,13 +1326,21 @@ function PageEditor({ page, pages, theme, strip, onSaved, onTitleDraft, onMenu, 
         <div className="doc-body">
           <BlockEditor
             key={contentVersion} theme={theme}
+            readOnly={readOnly}
             initialContent={draft.content}
-            onChange={(content) => update({ content })}
+            onChange={(content) => { if (!readOnly) update({ content }); }}
             bridge={{ pageId: page.id, pages, onOpenPage, onPagesChanged, onError }}
           />
         </div>
       </article>
     </div>
+
+    {shareOpen && isOwner && <ShareDialog
+      pageId={page.id}
+      pageTitle={draft.title}
+      onClose={() => setShareOpen(false)}
+      onChanged={(sharedNow) => onShareChanged(page.id, sharedNow)}
+    />}
 
     {historyOpen && <Modal title="Version history" onClose={closeHistory}>
       <div className="panel-list">
@@ -1258,10 +1350,10 @@ function PageEditor({ page, pages, theme, strip, onSaved, onTitleDraft, onMenu, 
           <span className="panel-item-meta">{new Date(revision.createdAt).toLocaleString()}</span>
           {index === 0
             ? <span className="pill">Current</span>
-            : <button className="btn-ghost" disabled={actionBusy} onClick={() => void restoreRevision(revision.revision)}><Undo2 size={13} />Restore</button>}
+            : !readOnly ? <button className="btn-ghost" disabled={actionBusy} onClick={() => void restoreRevision(revision.revision)}><Undo2 size={13} />Restore</button> : null}
         </div>)}
       </div>
-      <div className="panel-foot">Restoring keeps the current version in history.</div>
+      <div className="panel-foot">{readOnly ? "Showing up to 30 saved versions." : "Restoring keeps the current version in history."}</div>
     </Modal>}
   </>;
 }

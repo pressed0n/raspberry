@@ -110,6 +110,7 @@ export function TableView({
   onConfigProperty,
   refusalOf,
   onCell,
+  fileHrefFor,
 }: {
   database: DatabasePayload;
   view: ViewDef;
@@ -163,6 +164,7 @@ export function TableView({
      routes that id to a title write and the id of a real property to a cell write,
      so the table never has to know the difference. */
   onCell?: (rowId: string, propertyId: string, value: CellValue) => void;
+  fileHrefFor?: (id: string) => string;
 }) {
   const set = useMemo(() => selectRows(database, view.config), [database, view.config]);
   const editable = Boolean(onCell);
@@ -357,7 +359,7 @@ export function TableView({
                   same flex row as the data rows so the tick lands directly above the
                   ticks below it. */}
               <th scope="col" className="db-th db-gutter">
-                {set.rows.length ? (
+                {editable && set.rows.length ? (
                   <div className="db-gutter-inner">
                     <input
                       type="checkbox"
@@ -462,13 +464,15 @@ export function TableView({
                       }
                     />
                   ) : null}
-                  <input
-                    type="checkbox"
-                    className="db-check"
-                    aria-label={`Select ${row.title || "Untitled"}`}
-                    checked={selected.has(row.id)}
-                    onChange={() => toggle(row.id)}
-                  />
+                  {editable ? (
+                    <input
+                      type="checkbox"
+                      className="db-check"
+                      aria-label={`Select ${row.title || "Untitled"}`}
+                      checked={selected.has(row.id)}
+                      onChange={() => toggle(row.id)}
+                    />
+                  ) : null}
                   {/* The entry's own menu, anchored to the pair that opened it. Two verbs
                       and no more: the other objects' menu carries colour and "turn into"
                       because a block has a shape. An entry has a page — everything else
@@ -567,7 +571,7 @@ export function TableView({
                     /* …and a read-only table has no surface either, so the file's own name is
                        the way to it. Same summary the editable cell draws, so a column reads
                        the same whether or not it can be written to. */
-                    <FilesText value={property.id === primaryPropertyId ? row.title : row.cells[property.id] ?? null} />
+                    <FilesText value={property.id === primaryPropertyId ? row.title : row.cells[property.id] ?? null} hrefFor={fileHrefFor} />
                   ) : (
                     <span className="db-cell-text">{formatCell(property, property.id === primaryPropertyId ? row.title : row.cells[property.id] ?? null)}</span>
                   )}

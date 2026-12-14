@@ -55,16 +55,17 @@ import { MenuHeading, MenuSurface, useMenuDismiss } from "./menu";
  *  The two handlers are the peek's only entry point in a cell, and they are on the *tile*
  *  rather than the button: pressing the button opens the list, and a preview that appeared
  *  every time somebody reached for the cell would sit on top of the dropdown it just opened. */
-function FileTile({ file, onPeek, onPeekEnd }: {
+function FileTile({ file, onPeek, onPeekEnd, hrefFor = fileHref }: {
   file: FileRef;
   onPeek?: (node: Element) => void;
   onPeekEnd?: () => void;
+  hrefFor?: (id: string) => string;
 }) {
   if (isImageFile(file)) {
     return (
       <img
         className="db-files-tile"
-        src={fileHref(file.id)}
+        src={hrefFor(file.id)}
         alt=""
         loading="lazy"
         decoding="async"
@@ -89,14 +90,14 @@ function FileTile({ file, onPeek, onPeekEnd }: {
  * It is never used inside the cell's own button — a link inside a button is two controls in
  * one tab stop, and the browser has to guess which one Enter meant.
  */
-export function FilesSummary({ value, link = false }: { value: CellValue; link?: boolean }) {
+export function FilesSummary({ value, link = false, hrefFor = fileHref }: { value: CellValue; link?: boolean; hrefFor?: (id: string) => string }) {
   const peek = useFilePeek();
   const files = fileList(value);
   if (!files.length) return <span className="db-cell-empty">Empty</span>;
   const [first] = files;
   const rest = files.length - 1;
   const name = link ? (
-    <a className="db-files-first db-files-link" href={fileHref(first.id)} target="_blank" rel="noreferrer noopener" title={first.name}>
+    <a className="db-files-first db-files-link" href={hrefFor(first.id)} target="_blank" rel="noreferrer noopener" title={first.name}>
       {first.name}
     </a>
   ) : (
@@ -104,7 +105,7 @@ export function FilesSummary({ value, link = false }: { value: CellValue; link?:
   );
   return (
     <span className="db-files-summary">
-      <FileTile file={first} onPeek={(node) => peek.show(first, node)} onPeekEnd={peek.clear} />
+      <FileTile file={first} hrefFor={hrefFor} onPeek={(node) => peek.show(first, node)} onPeekEnd={peek.clear} />
       {name}
       {rest > 0 ? <span className="db-files-more">+{rest}</span> : null}
       <FilePeek peek={peek.peek} />
@@ -113,8 +114,8 @@ export function FilesSummary({ value, link = false }: { value: CellValue; link?:
 }
 
 /** The read-only table's cell. Same summary, as a link. */
-export function FilesText({ value }: { value: CellValue }) {
-  return <FilesSummary value={value} link />;
+export function FilesText({ value, hrefFor }: { value: CellValue; hrefFor?: (id: string) => string }) {
+  return <FilesSummary value={value} link hrefFor={hrefFor} />;
 }
 
 type Pending = { key: string; name: string };

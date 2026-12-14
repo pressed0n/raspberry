@@ -48,7 +48,7 @@ const firstLineAlignment: SideMenuMiddleware = {
   },
 };
 
-export default function BlockEditor({ initialContent, onChange, bridge, theme }: { initialContent: DocumentBlock[]; onChange: (content: DocumentBlock[]) => void; bridge: EditorBridge; theme: "dark" | "light" }) {
+export default function BlockEditor({ initialContent, onChange, bridge, theme, readOnly = false }: { initialContent: DocumentBlock[]; onChange: (content: DocumentBlock[]) => void; bridge: EditorBridge; theme: "dark" | "light"; readOnly?: boolean }) {
   const change = useRef(onChange); change.current = onChange;
   const actions = useRef(bridge); actions.current = bridge;
   const initial = useRef(editorDocument(initialContent));
@@ -98,7 +98,7 @@ export default function BlockEditor({ initialContent, onChange, bridge, theme }:
   // Dragging an image in from a web page carries the same html+Files payload as
   // copying one, so BlockNote hotlinked it exactly as the paste path did. See
   // ./editor/paste-images.ts.
-  useEffect(() => installImageDrop(editor), [editor]);
+  useEffect(() => (readOnly ? undefined : installImageDrop(editor)), [editor, readOnly]);
   // Enter in an empty *nested* list item should climb one level and stay a list
   // item. BlockNote's own order resets the empty item to a paragraph first and
   // only then outdents, so the marker vanished while the indent stayed — an
@@ -195,11 +195,11 @@ export default function BlockEditor({ initialContent, onChange, bridge, theme }:
     { title: "Link to page", subtext: "Link to an existing page without moving it", group: "Raspberry blocks", aliases: ["link to page", "existing page", "page link"], icon: <Link2 size={18} />, onItemClick: () => setPickerAnchor(editor.getTextCursorPosition().block.id) },
     ...[2, 3, 4, 5].map((count) => ({ title: `${count} columns`, subtext: `Arrange blocks in ${count} columns`, group: "Columns", aliases: [`${count} columns`, `columns ${count}`, `column ${count}`, `col${count}`], icon: <Columns3 size={18} />, onItemClick: () => insert(createColumns(count)) })),
   ];
-  return <ObjectSelectionProvider editor={editor}><EditorBridgeContext.Provider value={{ ...bridge, onChooseEmoji: setEmojiBlock }}>{creating && <div className="editor-operation" role="status"><LoaderCircle size={14} className="spin" />{creatingLabel}</div>}<BlockNoteView editor={editor} editable={!creating} theme={theme} slashMenu={false} emojiPicker={false} sideMenu={false} onChange={() => change.current(editor.document as DocumentBlock[])}>
-    <SideMenuController floatingUIOptions={floatingOptions} sideMenu={RaspberrySideMenu} />
-    <SuggestionMenuController triggerCharacter="/" shouldOpen={(state) => !state.selection.$from.parent.type.isInGroup("tableContent")} getItems={async (query) => filterSuggestionItems(items(), query)} />
-    <GridSuggestionMenuController triggerCharacter=":" columns={8} minQueryLength={0} getItems={async (query) => (await getDefaultReactEmojiPickerItems(editor, query)).slice(0, 96)} />
-  </BlockNoteView>{pickerAnchor && <PagePicker onClose={() => { restoreFocus.current = true; setPickerAnchor(null); }} onSelect={(page) => { insert(createPageLink(page), pickerAnchor); setPickerAnchor(null); }} />}{emojiBlock && <EmojiChooser editor={editor} onClose={() => { restoreFocus.current = true; setEmojiBlock(null); }} onSelect={(emoji) => { if (editor.getBlock(emojiBlock)) editor.updateBlock(emojiBlock, { type: "callout", props: { emoji } }); restoreFocus.current = true; setEmojiBlock(null); }} />}</EditorBridgeContext.Provider></ObjectSelectionProvider>;
+  return <ObjectSelectionProvider editor={editor}><EditorBridgeContext.Provider value={{ ...bridge, readOnly, onChooseEmoji: readOnly ? undefined : setEmojiBlock }}>{creating && <div className="editor-operation" role="status"><LoaderCircle size={14} className="spin" />{creatingLabel}</div>}<BlockNoteView editor={editor} editable={!creating && !readOnly} theme={theme} slashMenu={false} emojiPicker={false} sideMenu={false} onChange={() => { if (!readOnly) change.current(editor.document as DocumentBlock[]); }}>
+    {!readOnly && <SideMenuController floatingUIOptions={floatingOptions} sideMenu={RaspberrySideMenu} />}
+    {!readOnly && <SuggestionMenuController triggerCharacter="/" shouldOpen={(state) => !state.selection.$from.parent.type.isInGroup("tableContent")} getItems={async (query) => filterSuggestionItems(items(), query)} />}
+    {!readOnly && <GridSuggestionMenuController triggerCharacter=":" columns={8} minQueryLength={0} getItems={async (query) => (await getDefaultReactEmojiPickerItems(editor, query)).slice(0, 96)} />}
+  </BlockNoteView>{!readOnly && pickerAnchor && <PagePicker onClose={() => { restoreFocus.current = true; setPickerAnchor(null); }} onSelect={(page) => { insert(createPageLink(page), pickerAnchor); setPickerAnchor(null); }} />}{!readOnly && emojiBlock && <EmojiChooser editor={editor} onClose={() => { restoreFocus.current = true; setEmojiBlock(null); }} onSelect={(emoji) => { if (editor.getBlock(emojiBlock)) editor.updateBlock(emojiBlock, { type: "callout", props: { emoji } }); restoreFocus.current = true; setEmojiBlock(null); }} />}</EditorBridgeContext.Provider></ObjectSelectionProvider>;
 }
 
 function PagePicker({ onClose, onSelect }: { onClose: () => void; onSelect: (page: PageSummary) => void }) {

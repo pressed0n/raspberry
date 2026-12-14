@@ -16,6 +16,7 @@ import { request, RequestError } from "@/lib/api-client";
 import { resolveProperty } from "@/lib/database/properties";
 import { defaultViewConfig, primaryPropertyId, type CellValue, type DatabasePayload, type PropertyType, type ViewDef } from "@/lib/database/types";
 import { nextSorts } from "@/lib/database/rows";
+import { publicFileHref } from "@/lib/share";
 import { EditorBridgeContext } from "../editor/schema";
 import { useDatabase } from "./use-database";
 import type { SortDirection } from "./property-header";
@@ -47,8 +48,11 @@ const PRESS_OWNERS = [
 
 export function DatabaseBlock({ props }: { props: Record<string, unknown> }) {
   const { databaseId, viewId } = propsOf(props);
-  const { load, reload, apply, mutations, failure, refusal, dismissFailure } = useDatabase(databaseId);
   const bridge = useContext(EditorBridgeContext);
+  const readOnly = Boolean(bridge?.readOnly);
+  const publicToken = bridge?.publicToken;
+  const preloaded = bridge?.publicDatabases?.[databaseId];
+  const { load, reload, apply, mutations, failure, refusal, dismissFailure } = useDatabase(databaseId, preloaded, { static: Boolean(publicToken) });
   const [activeId, setActiveId] = useState(viewId);
   const [title, setTitle] = useState("");
   const [saving, setSaving] = useState(false);
@@ -342,18 +346,22 @@ export function DatabaseBlock({ props }: { props: Record<string, unknown> }) {
   return (
     <div className="db-block" contentEditable={false} suppressContentEditableWarning ref={guardPresses}>
       <div className="db-head">
-        <input
-          className="db-title"
-          value={title}
-          aria-label="Database title"
-          onChange={(event) => setTitle(event.target.value)}
-          onBlur={() => void rename()}
-          onKeyDown={(event) => {
-            if (event.key === "Enter") { event.preventDefault(); event.currentTarget.blur(); }
-            if (event.key === "Escape") { setTitle(payload.title); event.currentTarget.blur(); }
-          }}
-          onMouseDown={(event) => event.stopPropagation()}
-        />
+        {readOnly ? (
+          <div className="db-title">{payload.title}</div>
+        ) : (
+          <input
+            className="db-title"
+            value={title}
+            aria-label="Database title"
+            onChange={(event) => setTitle(event.target.value)}
+            onBlur={() => void rename()}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") { event.preventDefault(); event.currentTarget.blur(); }
+              if (event.key === "Escape") { setTitle(payload.title); event.currentTarget.blur(); }
+            }}
+            onMouseDown={(event) => event.stopPropagation()}
+          />
+        )}
         {saving ? <span className="db-saving">Saving…</span> : null}
       </div>
 
@@ -374,32 +382,39 @@ export function DatabaseBlock({ props }: { props: Record<string, unknown> }) {
       </div>
 
       {view && view.type === "table"
-        ? <TableView
-            database={payload}
-            view={{ ...view, config: view.config ?? defaultViewConfig }}
-            focusRow={focusRow}
-                  onNewRow={(title) => void addRow(undefined, title)}
-                  onNewRowAfter={(rowId) => void addRow(rowId)}
-                  onReorderRows={reorderRows}
-                  onDuplicateRow={duplicateRow}
-                  onTrashRow={trashRow}
-            onOpenRow={(rowId) => void bridge?.onOpenPage(rowId)}
-            onAddProperty={(type) => void addProperty(type)}
-            onRenameProperty={(propertyId, name) => void mutations.patchProperty(propertyId, { name })}
-            onIconProperty={iconProperty}
-            onDeleteProperty={(propertyId) => void mutations.deleteProperty(propertyId)}
-            onDuplicateProperty={duplicateProperty}
-            onHideProperty={hideProperty}
-            hidden={hiddenIds}
-            onShowProperty={showProperty}
-            onIconRow={iconRow}
-            onResizeProperty={resizeProperty}
-            onSortProperty={sortProperty}
-            onTypeProperty={changeType}
-            onConfigProperty={configProperty}
-            refusalOf={refusalOf}
-            onCell={writeCell}
-          />
+        ? readOnly
+          ? <TableView
+              database={payload}
+              view={{ ...view, config: view.config ?? defaultViewConfig }}
+              fileHrefFor={publicToken ? (id) => publicFileHref(publicToken, id) : undefined}
+              onOpenRow={!publicToken && bridge ? (rowId) => void bridge.onOpenPage(rowId) : undefined}
+            />
+          : <TableView
+              database={payload}
+              view={{ ...view, config: view.config ?? defaultViewConfig }}
+              focusRow={focusRow}
+                    onNewRow={(title) => void addRow(undefined, title)}
+                    onNewRowAfter={(rowId) => void addRow(rowId)}
+                    onReorderRows={reorderRows}
+                    onDuplicateRow={duplicateRow}
+                    onTrashRow={trashRow}
+              onOpenRow={(rowId) => void bridge?.onOpenPage(rowId)}
+              onAddProperty={(type) => void addProperty(type)}
+              onRenameProperty={(propertyId, name) => void mutations.patchProperty(propertyId, { name })}
+              onIconProperty={iconProperty}
+              onDeleteProperty={(propertyId) => void mutations.deleteProperty(propertyId)}
+              onDuplicateProperty={duplicateProperty}
+              onHideProperty={hideProperty}
+              hidden={hiddenIds}
+              onShowProperty={showProperty}
+              onIconRow={iconRow}
+              onResizeProperty={resizeProperty}
+              onSortProperty={sortProperty}
+              onTypeProperty={changeType}
+              onConfigProperty={configProperty}
+              refusalOf={refusalOf}
+              onCell={writeCell}
+            />
         : <div className="db-block-state db-block-error">This view type is not built yet.</div>}
 
       {failure ? (
