@@ -19,9 +19,9 @@ keeps it from rotting the way its predecessors did.
 
 - **Tests:** 699 passing, 0 failing, across 58 test files.
 - **Typecheck:** `tsc --noEmit` clean.
-- **Committed through:** `9f38f90` — docs(sync): the probe runs at three widths, and the measured counts.
+- **Committed through:** `53757bb` — feat(share): share pages with users and view-only public links (B57).
 - **Schema:** migrations 1–9.
-- **Working tree:** dirty (uncommitted work in progress).
+- **Working tree:** clean.
 <!-- SNAPSHOT:END -->
 
 Run it yourself, it takes four seconds:
