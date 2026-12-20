@@ -243,7 +243,16 @@ export function flushRecord(record: DraftRecord): Promise<boolean> {
       { get: () => record.sync, set: (next) => { record.sync = next; publish(record); } },
       async (payload) => {
         patch(record, { status: "saving" });
-        const { page } = await request<{ page: Page }>(`/api/pages/${record.id}`, { method: "PATCH", body: JSON.stringify(payload) });
+        const body = record.sync.persisted.shared
+          ? {
+              title: payload.title,
+              icon: payload.icon,
+              content: payload.content,
+              expectedRevision: payload.expectedRevision,
+              mutationId: payload.mutationId,
+            }
+          : payload;
+        const { page } = await request<{ page: Page }>(`/api/pages/${record.id}`, { method: "PATCH", body: JSON.stringify(body) });
         return page;
       },
     );

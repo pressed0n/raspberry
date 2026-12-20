@@ -259,9 +259,56 @@ async function databaseReferencesFile(sql: Sql, databaseId: string, fileId: stri
   return false;
 }
 
+async function isEditorWorkspaceForPage(
+  sql: Sql,
+  pageRow: Row,
+  candidateWorkspaceId: string,
+): Promise<boolean> {
+  const workspaceId = String(pageRow.workspace_id);
+  if (workspaceId === candidateWorkspaceId) return true;
+
+  const chain: string[] = [];
+  const seen = new Set<string>();
+  let current: Row | undefined = pageRow;
+  for (let hop = 0; hop < MAX_ANCESTOR_HOPS && current; hop += 1) {
+    if (current.deleted_at) return false;
+    const currentId = String(current.id);
+    if (seen.has(currentId)) break;
+    seen.add(currentId);
+    chain.push(currentId);
+
+    let nextId: string | null = current.parent_id ? String(current.parent_id) : null;
+    if (!nextId && current.database_id) {
+      const [dbRow]: Row[] = await sql.query(
+        "SELECT page_id FROM databases WHERE id=$1 AND workspace_id=$2",
+        [String(current.database_id), workspaceId],
+      );
+      nextId = dbRow?.page_id ? String(dbRow.page_id) : null;
+    }
+    if (!nextId) break;
+    const [parentRow]: Row[] = await sql.query(
+      "SELECT * FROM pages WHERE id=$1 AND workspace_id=$2",
+      [nextId, workspaceId],
+    );
+    current = parentRow;
+  }
+
+  if (!chain.length) return false;
+  const slots = chain.map((_, index) => `$${index + 2}`).join(",");
+  const rows = await sql.query(
+    `SELECT 1 FROM page_shares ps
+     JOIN memberships m ON m.user_id = ps.user_id
+     WHERE m.workspace_id=$1 AND ps.role='editor' AND ps.page_id IN (${slots})
+     LIMIT 1`,
+    [candidateWorkspaceId, ...chain],
+  );
+  return rows.length > 0;
+}
+
 /**
  * Checks whether `actor` may read a file stored in `fileWorkspaceId` via a
- * shared page (either in a media block or in a `files` database cell).
+ * shared page (either in a media block or in a `files` database cell), including
+ * files uploaded by a shared-page editor into the owner's page.
  */
 export async function actorHasFileAccess(
   sql: Sql,
@@ -270,18 +317,55 @@ export async function actorHasFileAccess(
   fileWorkspaceId: string,
 ): Promise<boolean> {
   if (actor.workspaceId === fileWorkspaceId) return true;
+
+  const ownPages = await sql.query(
+    "SELECT * FROM pages WHERE workspace_id=$1 AND deleted_at IS NULL AND content LIKE $2",
+    [actor.workspaceId, `%${fileId}%`],
+  );
+  for (const row of ownPages) {
+    try {
+      const blocks = JSON.parse(String(row.content)) as DocumentBlock[];
+      if (extractBlockFileIds(blocks).includes(fileId) && await isEditorWorkspaceForPage(sql, row, fileWorkspaceId)) {
+        return true;
+      }
+    } catch { /* ignore */ }
+  }
+
+  const ownDbs = await sql.query(
+    "SELECT id, page_id FROM databases WHERE workspace_id=$1",
+    [actor.workspaceId],
+  );
+  for (const db of ownDbs) {
+    if (!(await databaseReferencesFile(sql, String(db.id), fileId))) continue;
+    const [ownerPage]: Row[] = await sql.query(
+      "SELECT * FROM pages WHERE id=$1 AND workspace_id=$2 AND deleted_at IS NULL",
+      [String(db.page_id), actor.workspaceId],
+    );
+    if (ownerPage && await isEditorWorkspaceForPage(sql, ownerPage, fileWorkspaceId)) {
+      return true;
+    }
+  }
+
   const { pages, databaseIds } = await listAccessibleForeignPages(sql, actor.userId, actor.workspaceId);
   for (const entry of pages) {
-    if (String(entry.row.workspace_id) !== fileWorkspaceId) continue;
     try {
       const blocks = JSON.parse(String(entry.row.content)) as DocumentBlock[];
-      if (extractBlockFileIds(blocks).includes(fileId)) return true;
+      if (extractBlockFileIds(blocks).includes(fileId) && await isEditorWorkspaceForPage(sql, entry.row, fileWorkspaceId)) {
+        return true;
+      }
     } catch { /* ignore */ }
   }
   for (const dbId of databaseIds) {
-    const [db] = await sql.query("SELECT workspace_id FROM databases WHERE id=$1", [dbId]);
-    if (!db || String(db.workspace_id) !== fileWorkspaceId) continue;
-    if (await databaseReferencesFile(sql, dbId, fileId)) return true;
+    if (!(await databaseReferencesFile(sql, dbId, fileId))) continue;
+    const [db] = await sql.query("SELECT workspace_id, page_id FROM databases WHERE id=$1", [dbId]);
+    if (!db) continue;
+    const [ownerPage]: Row[] = await sql.query(
+      "SELECT * FROM pages WHERE id=$1 AND workspace_id=$2 AND deleted_at IS NULL",
+      [String(db.page_id), String(db.workspace_id)],
+    );
+    if (ownerPage && await isEditorWorkspaceForPage(sql, ownerPage, fileWorkspaceId)) {
+      return true;
+    }
   }
   return false;
 }

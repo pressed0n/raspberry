@@ -74,23 +74,28 @@ async function nextSiblingPosition(sql: Sql, actor: Actor, parentId: string | nu
 async function updatePage(sql: Sql, actor: Actor, id: string, data: PatchPageInput, hash: string) {
   const resolved = await resolvePageAccess(sql, actor, id);
   if (!resolved.access.canEdit) throw new AppError(403, "forbidden", "You have view-only access to this page.");
-  if (!resolved.access.inWorkspace && (data.favorite !== undefined || data.parentId !== undefined)) {
-    throw new AppError(403, "forbidden", "Only the page owner can move or favourite a shared page.");
-  }
   const effectiveActor: Actor = { ...actor, workspaceId: resolved.access.ownerWorkspaceId };
   const previous = await receipt(sql, effectiveActor, data.mutationId, hash); if (previous) return previous;
   const current = resolved.row;
+  if (Number(current.revision) !== data.expectedRevision) {
+    throw new AppError(409, "revision_conflict", "This page changed elsewhere. Your draft is preserved; reload the saved version before trying again.");
+  }
+  const currentFavorite = Number(current.favorite) === 1;
+  const previousParent = current.parent_id ? String(current.parent_id) : null;
+  if (!resolved.access.inWorkspace && ((data.favorite !== undefined && data.favorite !== currentFavorite) || (data.parentId !== undefined && data.parentId !== previousParent))) {
+    throw new AppError(403, "forbidden", "Only the page owner can move or favourite a shared page.");
+  }
   const content = data.content ?? JSON.parse(String(current.content));
   await validatePageReferences(sql, effectiveActor, content);
-  const previousParent = current.parent_id ? String(current.parent_id) : null;
-  const parentId = data.parentId === undefined ? previousParent : data.parentId;
+  const parentId = resolved.access.inWorkspace && data.parentId !== undefined ? data.parentId : previousParent;
+  const favorite = resolved.access.inWorkspace && data.favorite !== undefined ? (data.favorite ? 1 : 0) : current.favorite;
   /* A reparent through a plain patch appends to the end of its new siblings. Without
      this the page would keep the position it held among its *old* siblings and could
      tie with one already there — two pages claiming slot 3, separated only by
      created_at, which is the invisible ordering this change exists to remove. */
   const position = parentId === previousParent ? Number(current.position ?? 0) : await nextSiblingPosition(sql, effectiveActor, parentId);
   if (parentId !== previousParent) await assertMovable(sql, effectiveActor, id, parentId);
-  const [row] = await sql.query("UPDATE pages SET title=$1,icon=$2,content=$3,plain_text=$4,favorite=$5,parent_id=$6,revision=revision+1,updated_at=$7,position=$11 WHERE id=$8 AND workspace_id=$9 AND revision=$10 AND deleted_at IS NULL RETURNING *", [data.title === undefined ? current.title : data.title || "Untitled", data.icon ?? current.icon, JSON.stringify(content), plainText(content), data.favorite === undefined ? current.favorite : data.favorite ? 1 : 0, parentId, new Date().toISOString(), id, effectiveActor.workspaceId, data.expectedRevision, position]);
+  const [row] = await sql.query("UPDATE pages SET title=$1,icon=$2,content=$3,plain_text=$4,favorite=$5,parent_id=$6,revision=revision+1,updated_at=$7,position=$11 WHERE id=$8 AND workspace_id=$9 AND revision=$10 AND deleted_at IS NULL RETURNING *", [data.title === undefined ? current.title : data.title || "Untitled", data.icon ?? current.icon, JSON.stringify(content), plainText(content), favorite, parentId, new Date().toISOString(), id, effectiveActor.workspaceId, data.expectedRevision, position]);
   if (!row) throw new AppError(409, "revision_conflict", "This page changed elsewhere. Your draft is preserved; reload the saved version before trying again.");
   await snapshot(sql, row, effectiveActor);
   const meta = resolved.access.inWorkspace

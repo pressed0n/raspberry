@@ -11,6 +11,7 @@ import { stamp } from "../src/server/sync";
 import { isPublicSharePath } from "../src/proxy";
 import { fileHref } from "../src/lib/database/property-types/files";
 import { publicFileHref, publicPagePath } from "../src/lib/share";
+import { adoptedRemote, initialSync } from "../src/lib/draft-sync";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -393,4 +394,162 @@ test("proxy public share matcher admits only GET/HEAD on valid public share rout
   assert.equal(isPublicSharePath(`/api/public/pages/${token}/files/${fileId}`, "GET"), true);
   assert.equal(isPublicSharePath(`/api/public/pages/${token}`, "DELETE"), false);
   assert.equal(isPublicSharePath(`/api/pages/${fileId}`, "GET"), false);
+});
+
+test("shared editor can save full draft payload without changing owner fields, and stale favorite returns 409", async () => {
+  const fx = await setupFixture();
+  try {
+    const created = await fx.pages.create(fx.owner, { title: "Draft Page", mutationId: randomUUID() });
+    await fx.shares.shareWithUser(fx.owner, created.id, { email: "bob@example.com", role: "editor" });
+
+    // 1. Collaborator sends full browser draft-sync payload with unchanged favorite: false
+    const collabView1 = await fx.pages.get(fx.collab, created.id);
+    const saved1 = await fx.pages.patch(fx.collab, created.id, {
+      title: "Draft Page Edited",
+      icon: collabView1.icon,
+      content: [
+        { id: randomUUID(), type: "paragraph", props: {}, content: [{ type: "text", text: "Hello from Bob", styles: {} }], children: [] },
+      ],
+      favorite: false,
+      expectedRevision: collabView1.revision,
+      mutationId: randomUUID(),
+    });
+    assert.equal(saved1.title, "Draft Page Edited");
+    assert.equal(saved1.favorite, false);
+
+    const ownerRead1 = await fx.pages.get(fx.owner, created.id);
+    assert.equal(ownerRead1.title, "Draft Page Edited");
+    assert.equal(ownerRead1.content[0]?.type, "paragraph");
+
+    // 2. Collaborator attempting to change favorite (false -> true) is rejected with 403
+    await assert.rejects(
+      () => fx.pages.patch(fx.collab, created.id, {
+        title: "Should fail",
+        favorite: true,
+        expectedRevision: saved1.revision,
+        mutationId: randomUUID(),
+      }),
+      (err: unknown) => err instanceof AppError && err.status === 403 && err.message === "Only the page owner can move or favourite a shared page.",
+    );
+
+    // 3. Collaborator attempting to change parentId is rejected with 403
+    const otherParent = await fx.pages.create(fx.owner, { title: "Other Parent", mutationId: randomUUID() });
+    await assert.rejects(
+      () => fx.pages.patch(fx.collab, created.id, {
+        parentId: otherParent.id,
+        expectedRevision: saved1.revision,
+        mutationId: randomUUID(),
+      }),
+      (err: unknown) => err instanceof AppError && err.status === 403 && err.message === "Only the page owner can move or favourite a shared page.",
+    );
+
+    // 4. Owner stars the page (bumping revision); collaborator with stale revision + old favorite gets 409, not 403
+    const starred = await fx.pages.patch(fx.owner, created.id, {
+      favorite: true,
+      expectedRevision: saved1.revision,
+      mutationId: randomUUID(),
+    });
+    assert.equal(starred.favorite, true);
+    await assert.rejects(
+      () => fx.pages.patch(fx.collab, created.id, {
+        title: "Stale edit",
+        icon: saved1.icon,
+        content: saved1.content,
+        favorite: false,
+        expectedRevision: saved1.revision,
+        mutationId: randomUUID(),
+      }),
+      (err: unknown) => err instanceof AppError && err.status === 409 && err.code === "revision_conflict",
+    );
+
+    // 5. After reloading, collaborator sends full payload matching favorite: true and succeeds
+    const collabView2 = await fx.pages.get(fx.collab, created.id);
+    assert.equal(collabView2.favorite, true);
+    const saved2 = await fx.pages.patch(fx.collab, created.id, {
+      title: "Draft Page Starred Edit",
+      icon: collabView2.icon,
+      content: collabView2.content,
+      favorite: true,
+      expectedRevision: collabView2.revision,
+      mutationId: randomUUID(),
+    });
+    assert.equal(saved2.title, "Draft Page Starred Edit");
+    assert.equal(saved2.favorite, true);
+
+    // 6. Collaborator attempting to unstar (true -> false) is rejected with 403
+    await assert.rejects(
+      () => fx.pages.patch(fx.collab, created.id, {
+        favorite: false,
+        expectedRevision: saved2.revision,
+        mutationId: randomUUID(),
+      }),
+      (err: unknown) => err instanceof AppError && err.status === 403 && err.message === "Only the page owner can move or favourite a shared page.",
+    );
+
+    const ownerRead2 = await fx.pages.get(fx.owner, created.id);
+    assert.equal(ownerRead2.title, "Draft Page Starred Edit");
+    assert.equal(ownerRead2.favorite, true);
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test("owner can view files uploaded by a shared editor into the shared page, not unrelated files", async () => {
+  const fx = await setupFixture();
+  try {
+    const sharedPage = await fx.pages.create(fx.owner, { title: "Media Share", mutationId: randomUUID() });
+    await fx.shares.shareWithUser(fx.owner, sharedPage.id, { email: "bob@example.com", role: "editor" });
+
+    const collabFile = await fx.files.store(
+      fx.collab,
+      "collab-shot.png",
+      new Request("http://localhost/api/files", { method: "POST", body: PNG }),
+    );
+    const collabPrivate = await fx.files.store(
+      fx.collab,
+      "collab-private.png",
+      new Request("http://localhost/api/files", { method: "POST", body: Buffer.concat([PNG, Buffer.from("private")]) }),
+    );
+
+    await fx.pages.patch(fx.collab, sharedPage.id, {
+      expectedRevision: sharedPage.revision,
+      mutationId: randomUUID(),
+      content: [
+        { id: randomUUID(), type: "image", props: { url: fileHref(collabFile.id), caption: "From Bob" }, children: [] },
+      ],
+    });
+
+    const ownerFileRes = await fx.files.serve(fx.owner, collabFile.id, null);
+    assert.equal(ownerFileRes.status, 200);
+
+    await assert.rejects(
+      () => fx.files.serve(fx.owner, collabPrivate.id, null),
+      (err: unknown) => err instanceof AppError && err.status === 404,
+    );
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test("adoptedRemote adopts a role upgrade at the same revision", async () => {
+  const fx = await setupFixture();
+  try {
+    const created = await fx.pages.create(fx.owner, { title: "Role Upgrade", mutationId: randomUUID() });
+    await fx.shares.shareWithUser(fx.owner, created.id, { email: "bob@example.com", role: "viewer" });
+
+    const asViewer = await fx.pages.get(fx.collab, created.id);
+    assert.equal(asViewer.access, "viewer");
+    const syncState = initialSync(asViewer);
+
+    await fx.shares.shareWithUser(fx.owner, created.id, { email: "bob@example.com", role: "editor" });
+    const asEditor = await fx.pages.get(fx.collab, created.id);
+    assert.equal(asEditor.revision, asViewer.revision);
+    assert.equal(asEditor.access, "editor");
+
+    const adopted = adoptedRemote(syncState, asEditor);
+    assert.ok(adopted, "expected adoptedRemote to accept role change at the same revision");
+    assert.equal(adopted.persisted.access, "editor");
+  } finally {
+    await fx.cleanup();
+  }
 });

@@ -95,7 +95,7 @@ export function adoptedAppend(state: SyncState, fresh: Page): SyncState | null {
  * document would remount the editor under the reader for no reason.
  */
 export function adoptedRemote(state: SyncState, fresh: Page): SyncState | null {
-  if (fresh.revision <= state.persisted.revision) return null;
+  if (fresh.revision <= state.persisted.revision && fresh.access === state.persisted.access) return null;
   if (hasUnsavedChanges(state)) return null;
   /* A fresh `SyncState`, not a patch of the old one: `latest` must become the
      server's copy, and both counters start level so the record is clean. Anything
