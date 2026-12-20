@@ -17,9 +17,9 @@ keeps it from rotting the way its predecessors did.
 
 <!-- SNAPSHOT:BEGIN — checked by tests/docs-freshness.test.ts -->
 
-- **Tests:** 699 passing, 0 failing, across 58 test files.
+- **Tests:** 702 passing, 0 failing, across 58 test files.
 - **Typecheck:** `tsc --noEmit` clean.
-- **Committed through:** `53757bb` — feat(share): share pages with users and view-only public links (B57).
+- **Committed through:** `aa790c9` — fix(share): allow collaborators to save edits on shared pages.
 - **Schema:** migrations 1–9.
 - **Working tree:** clean.
 <!-- SNAPSHOT:END -->
